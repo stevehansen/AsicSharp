@@ -1,6 +1,6 @@
 # AsicSharp - STRIDE Threat Model
 
-**Version:** 1.8
+**Version:** 1.11
 **Created:** 2026-02-28
 **Next Review:** 2029-02-28
 
@@ -109,7 +109,7 @@ AsicSharp is a .NET library and CLI tool for creating and verifying ASiC-S (Simp
 | ID | Threat | Attack Path | Likelihood | Impact | Score | Control | Mitigation |
 |----|--------|-------------|------------|--------|-------|---------|------------|
 | T-1 | ZIP path traversal on extract | Malicious ASiC-S container contains ZIP entry with `../` in filename; CLI `extract` writes to arbitrary path | 1 (Very Low) | 4 (Critical) | 4 | V5 File Handling | **Mitigated.** `Extract()` and `Verify()` apply `Path.GetFileName()` to strip directory components from ZIP entry names. Fixed in [#1](https://github.com/stevehansen/AsicSharp/issues/1). |
-| T-2 | Data tampering in container | Attacker modifies data inside an ASiC-S container | 2 (Low) | 3 (High) | 6 | V11 Cryptography | Verification detects hash mismatch. Timestamp token binds to original data hash. |
+| T-2 | Data tampering in container | Attacker modifies data inside an ASiC-S container | 2 (Low) | 3 (High) | 6 | V11 Cryptography | Verification detects hash mismatch. Timestamp token binds to original data hash. The token entry must be exactly one DER value — bytes appended after it, which the TSA never signed, fail `Timestamp token decode` ([#48](https://github.com/stevehansen/AsicSharp/issues/48)). The TSA signature is checked against the token's own imprint, so a data change fails only the hash step and a signature failure always means the token itself was altered. |
 | T-3 | Timestamp replay | Attacker replays a previously captured timestamp token | 1 (Very Low) | 2 (Medium) | 2 | V11 Cryptography | **Mitigated.** `TsaClient` generates a random 8-byte nonce when `UseNonce` is true (default). `ProcessResponse` validates the nonce in the TSA response. Tokens are also bound to a specific data hash. |
 | T-4 | TSA response interception (HTTP) | TSA URLs use HTTP; MITM could intercept and modify responses | 1 (Very Low) | 3 (High) | 3 | V12 Secure Communication / V11 Cryptography | RFC 3161 TSA responses are cryptographically signed — a modified response fails `ProcessResponse` validation regardless of transport. HTTP is standard for TSAs (security is in the signature, not the transport). |
 | T-5 | XXE/XML bomb in ASiCManifest | Malicious ASiC-E container contains crafted ASiCManifest.xml with external entity references or recursive expansion | 1 (Very Low) | 3 (High) | 3 | V1 Encoding & Sanitization | **Mitigated.** `XDocument.Parse()` in .NET does not process DTDs or resolve external entities by default. XML bomb expansion is bounded by .NET's default XML reader limits. |
@@ -242,6 +242,7 @@ None — all previously high-priority threats have been mitigated.
 | 1.6 | 2026-08-27 | ASiC-E completeness pass | T-9 partially mitigated: added the informational `Manifest completeness` verification step and `AsicVerifyResult.UnreferencedFileNames`, and restricted both `Extract` and `ExtractAll` to manifest-referenced files for ASiC-E, closing the verify-then-extract exposure — `Extract` picked the first entry in attacker-chosen ZIP order. Impact lowered High → Medium (score 6 → 4); residual-risk row rewritten to record that `IsValid` still ignores completeness by design |
 | 1.7 | 2026-08-27 | Stream overloads | Corrected D-3, whose mitigation credited a `CreateAsync(Stream, ...)` overload that copies to `byte[]` internally. Added the genuinely streaming `CreateToStreamAsync` / `Verify(Stream)` / `ExtractToStreamAsync` paths and recorded the remaining residual (ASiC-S `DataBytes`, ASiC-E create and renewal). All three refuse a non-seekable stream, so an unknown-length input is never buffered without bound |
 | 1.8 | 2026-12-05 | External review (Antigravity) follow-up | Added T-10 (duplicate ZIP entry shadowing — mitigated) and R-3 (signature timestamp covered the data, not the signature — mitigated, CAdES-BES residual). Re-checked T-4: a forged TSA signature is rejected by `ProcessResponse` itself, now pinned by an offline test against an in-memory signing TSA. |
+| 1.11 | 2026-12-06 | Verification hardening | T-2: trailing bytes after a timestamp token now fail verification, and the TSA signature is checked against the token's own imprint ([#48](https://github.com/stevehansen/AsicSharp/issues/48)). Unknown token hash OIDs and manifest digest URIs fail a step instead of aborting verification. Numbered after v1.9 ([#59](https://github.com/stevehansen/AsicSharp/pull/59)) and v1.10 ([#60](https://github.com/stevehansen/AsicSharp/pull/60)), which land separately. |
 
 ---
 
