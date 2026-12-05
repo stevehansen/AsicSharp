@@ -31,7 +31,8 @@ Reporting, check by check, whether a container's bytes are unaltered — and not
 
 ## Gotchas
 
-- **`DataHash` and `HashAlgorithm` can disagree on the same result** — `DataHash` is recomputed with `options.HashAlgorithm` while `HashAlgorithm` comes from the token. A SHA-512 container yields a SHA-256 hex labelled "SHA512".
+- **`DataHash` uses the token's hash algorithm**, same as `HashAlgorithm` (options only when no token decoded). The TSA signature step checks the token's own imprint, so modified data fails only the hash step. Trailing bytes after a token or an unknown hash OID fail `Timestamp token decode`.
+- **Real tokens in unit tests:** use `TestTimestampAuthority` (in-memory TSA) instead of the placeholder token.
 - **`DataBytes` is ASiC-S only** — null for a valid ASiC-E container.
 - **ASiC-E completeness is reported, not enforced** — an unreferenced ZIP data entry is still never hashed, but it is named in `UnreferencedFileNames` and excluded from `ExtractAll`. `IsValid` ignores it by design; enforce "every byte covered" yourself. Null (not empty) for ASiC-S. Partially mitigated: `STRIDE.md` T-9, #25.
 - **`FailResult` returns a truncated `Steps` list** on early exit; length is not fixed.
