@@ -47,6 +47,12 @@ internal static class AsicConstants
     /// <summary>ETSI TS 102 918 namespace for ASiCManifest.</summary>
     public const string AsicManifestNamespace = "http://uri.etsi.org/02918/v1.2.1#";
 
+    /// <summary>
+    /// XML-DSig namespace. The ASiCManifest schema imports <c>DigestMethod</c> and
+    /// <c>DigestValue</c> from here rather than declaring its own.
+    /// </summary>
+    public const string XmlDsigNamespace = "http://www.w3.org/2000/09/xmldsig#";
+
     /// <summary>MIME type for timestamp tokens.</summary>
     public const string TimestampMimeType = "application/vnd.etsi.timestamp-token";
 

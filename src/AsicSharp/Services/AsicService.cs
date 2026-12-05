@@ -354,7 +354,7 @@ public sealed class AsicService : IAsicService
         byte[]? signatureBytes = null;
         if (_options.SigningCertificate != null)
         {
-            signatureBytes = CreateCmsSignature(data, _options.SigningCertificate, tsResult.TokenBytes);
+            signatureBytes = await CreateCmsSignatureAsync(data, _options.SigningCertificate, cancellationToken);
         }
 
         // Build the ASiC-S container
@@ -527,6 +527,14 @@ public sealed class AsicService : IAsicService
         {
             // Step 1: Parse the ZIP
             using var zip = openArchive();
+
+            var ambiguity = FindAmbiguousEntry(zip);
+            if (ambiguity != null)
+            {
+                steps.Add(new VerificationStep { Name = "Container structure", Passed = false, Detail = ambiguity });
+                return FailResult(ambiguity, steps);
+            }
+
             steps.Add(new VerificationStep { Name = "Container structure", Passed = true, Detail = "Valid ZIP archive" });
 
             // Step 2: Validate MIME type and detect container type
@@ -798,7 +806,7 @@ public sealed class AsicService : IAsicService
         byte[]? signatureBytes = null;
         if (_options.SigningCertificate != null)
         {
-            signatureBytes = CreateCmsSignature(manifestBytes, _options.SigningCertificate, tsResult.TokenBytes);
+            signatureBytes = await CreateCmsSignatureAsync(manifestBytes, _options.SigningCertificate, cancellationToken);
         }
 
         // Build the ASiC-E container
@@ -939,7 +947,27 @@ public sealed class AsicService : IAsicService
 #else
         var containerBytes = File.ReadAllBytes(filePath);
 #endif
-        return await RenewAsync(containerBytes, cancellationToken);
+        var result = await RenewAsync(containerBytes, cancellationToken);
+
+        // Write beside the original and swap, so a crash mid-write never leaves a
+        // truncated container where the only copy of the proof used to be.
+        var tempPath = filePath + ".renew.tmp";
+        try
+        {
+#if NET8_0_OR_GREATER
+            await File.WriteAllBytesAsync(tempPath, result.ContainerBytes, cancellationToken);
+#else
+            File.WriteAllBytes(tempPath, result.ContainerBytes);
+#endif
+            File.Replace(tempPath, filePath, destinationBackupFileName: null);
+        }
+        finally
+        {
+            if (File.Exists(tempPath))
+                File.Delete(tempPath);
+        }
+
+        return result;
     }
 
     public AsicContainerType GetContainerType(byte[] containerBytes)
@@ -951,6 +979,11 @@ public sealed class AsicService : IAsicService
         {
             using var zip = OpenZip(containerBytes);
 
+            // Manifest presence outranks the mimetype, exactly as Verify routes it, so the
+            // probe never names a different profile than the one Verify will check.
+            if (zip.GetEntry(AsicConstants.AsicManifestEntryPath) != null)
+                return AsicContainerType.Extended;
+
             var mimeEntry = zip.GetEntry(AsicConstants.MimeTypeEntryName);
             if (mimeEntry != null)
             {
@@ -960,10 +993,6 @@ public sealed class AsicService : IAsicService
                 if (string.Equals(mimeType, AsicConstants.MimeTypeExtended, StringComparison.OrdinalIgnoreCase))
                     return AsicContainerType.Extended;
             }
-
-            // Fallback: check for ASiCManifest.xml presence (ASiC-E indicator)
-            if (zip.GetEntry(AsicConstants.AsicManifestEntryPath) != null)
-                return AsicContainerType.Extended;
 
             // Has a mimetype entry but unrecognized content, or no mimetype at all
             return AsicContainerType.None;
@@ -1097,27 +1126,47 @@ public sealed class AsicService : IAsicService
         return ms.ToArray();
     }
 
-    private static byte[] CreateCmsSignature(
-        byte[] data, X509Certificate2 signingCert, byte[] timestampToken)
+    /// <summary>
+    /// Builds a detached CMS signature over <paramref name="data"/> with a signature
+    /// timestamp (id-aa-signatureTimeStampToken). Per RFC 3161 Appendix A that token must
+    /// cover the SignerInfo's signature value, not the data, so it takes a second TSA call.
+    /// </summary>
+    private async Task<byte[]> CreateCmsSignatureAsync(
+        byte[] data, X509Certificate2 signingCert, CancellationToken cancellationToken)
     {
         var contentInfo = new ContentInfo(data);
         var signedCms = new SignedCms(contentInfo, detached: true);
 
         var signer = new CmsSigner(SubjectIdentifierType.IssuerAndSerialNumber, signingCert)
         {
-            DigestAlgorithm = new System.Security.Cryptography.Oid("2.16.840.1.101.3.4.2.1"), // SHA-256
+            DigestAlgorithm = HashAlgorithmNameToOid(_options.HashAlgorithm),
             IncludeOption = X509IncludeOption.WholeChain
         };
 
         signedCms.ComputeSignature(signer);
 
-        // Embed the timestamp as an unsigned attribute
-        signedCms.SignerInfos[0].AddUnsignedAttribute(
+        var signerInfo = signedCms.SignerInfos[0];
+        var signatureHash = ComputeHash(signerInfo.GetSignature(), _options.HashAlgorithm);
+        var signatureTimestamp = await _tsaClient.RequestTimestampAsync(
+            signatureHash, _options.HashAlgorithm, cancellationToken);
+
+        signerInfo.AddUnsignedAttribute(
             new AsnEncodedData(
-                new System.Security.Cryptography.Oid("1.2.840.113549.1.9.16.2.14"),
-                timestampToken));
+                new System.Security.Cryptography.Oid(SignatureTimeStampTokenOid),
+                signatureTimestamp.TokenBytes));
 
         return signedCms.Encode();
+    }
+
+    private const string SignatureTimeStampTokenOid = "1.2.840.113549.1.9.16.2.14";
+
+    private static System.Security.Cryptography.Oid HashAlgorithmNameToOid(HashAlgorithmName name)
+    {
+        if (name == HashAlgorithmName.SHA256) return new System.Security.Cryptography.Oid("2.16.840.1.101.3.4.2.1");
+        if (name == HashAlgorithmName.SHA384) return new System.Security.Cryptography.Oid("2.16.840.1.101.3.4.2.2");
+        if (name == HashAlgorithmName.SHA512) return new System.Security.Cryptography.Oid("2.16.840.1.101.3.4.2.3");
+        if (name == HashAlgorithmName.SHA1) return new System.Security.Cryptography.Oid("1.3.14.3.2.26");
+        throw new ArgumentException($"Unsupported hash algorithm: {name.Name}", nameof(name));
     }
 
     private sealed record TimestampVerification(
@@ -1275,6 +1324,15 @@ public sealed class AsicService : IAsicService
     }
 
     private static readonly XNamespace AsicNs = AsicConstants.AsicManifestNamespace;
+    private static readonly XNamespace DsNs = AsicConstants.XmlDsigNamespace;
+
+    /// <summary>
+    /// Finds a digest child of a DataObjectReference. ETSI places it in the XML-DSig
+    /// namespace; earlier AsicSharp versions wrote it in the ASiC namespace, so those
+    /// containers are still read.
+    /// </summary>
+    private static XElement? DigestElement(XElement dataRef, string localName)
+        => dataRef.Element(DsNs + localName) ?? dataRef.Element(AsicNs + localName);
 
     /// <summary>
     /// Builds the ASiCManifest and reports the hex-encoded digest it recorded for each
@@ -1291,6 +1349,7 @@ public sealed class AsicService : IAsicService
         var doc = new XDocument(
             new XDeclaration("1.0", "UTF-8", null),
             new XElement(AsicNs + "ASiCManifest",
+                new XAttribute(XNamespace.Xmlns + "ds", DsNs.NamespaceName),
                 new XElement(AsicNs + "SigReference",
                     new XAttribute("URI", AsicConstants.TimestampEntryPath),
                     new XAttribute("MimeType", AsicConstants.TimestampMimeType)),
@@ -1301,9 +1360,9 @@ public sealed class AsicService : IAsicService
                     return new XElement(AsicNs + "DataObjectReference",
                         new XAttribute("URI", f.FileName),
                         new XAttribute("MimeType", GetMimeType(f.FileName)),
-                        new XElement(AsicNs + "DigestMethod",
+                        new XElement(DsNs + "DigestMethod",
                             new XAttribute("Algorithm", xmlUri)),
-                        new XElement(AsicNs + "DigestValue",
+                        new XElement(DsNs + "DigestValue",
                             Convert.ToBase64String(hash)));
                 })));
 
@@ -1379,8 +1438,8 @@ public sealed class AsicService : IAsicService
                 continue;
             }
 
-            var digestMethodEl = dataRef.Element(AsicNs + "DigestMethod");
-            var digestValueEl = dataRef.Element(AsicNs + "DigestValue");
+            var digestMethodEl = DigestElement(dataRef, "DigestMethod");
+            var digestValueEl = DigestElement(dataRef, "DigestValue");
 
             if (digestMethodEl == null || digestValueEl == null)
             {
@@ -1588,6 +1647,10 @@ public sealed class AsicService : IAsicService
     /// </summary>
     private static List<ZipArchiveEntry> FindCoveredDataEntries(ZipArchive zip)
     {
+        var ambiguity = FindAmbiguousEntry(zip);
+        if (ambiguity != null)
+            throw new InvalidAsicContainerException(ambiguity);
+
         var dataEntries = FindDataEntries(zip);
         var referencedNames = ReadManifestReferencedNames(zip);
 
@@ -1624,6 +1687,25 @@ public sealed class AsicService : IAsicService
                 .Select(r => r.Attribute("URI")?.Value)
                 .Where(uri => uri != null)!,
             StringComparer.Ordinal);
+    }
+
+    /// <summary>
+    /// Describes why the archive cannot be read unambiguously, or returns <c>null</c>.
+    /// A ZIP may carry two entries under one name; lookups see only the first, extraction
+    /// writes both, so a second copy could be verified as the first and then overwrite it
+    /// on disk. Names are compared case-insensitively because they collide on extraction
+    /// to a case-insensitive file system, and create already rejects such pairs.
+    /// </summary>
+    private static string? FindAmbiguousEntry(ZipArchive zip)
+    {
+        var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        foreach (var entry in zip.Entries)
+        {
+            if (!seen.Add(entry.FullName))
+                return $"Duplicate ZIP entry name: '{entry.FullName}'";
+        }
+
+        return null;
     }
 
     private static List<ZipArchiveEntry> FindDataEntries(ZipArchive zip)
