@@ -36,6 +36,75 @@ public class TsaClientTests
         return new TsaClient(httpClient, _options);
     }
 
+    private static MockHttpMessageHandler RespondWith(
+        TestTimestampAuthority tsa, bool corruptSignature = false) => new()
+    {
+        SendAsyncFunc = async (req, ct) =>
+        {
+            var requestBytes = await req.Content!.ReadAsByteArrayAsync(ct);
+            return new HttpResponseMessage(HttpStatusCode.OK)
+            {
+                Content = new ByteArrayContent(tsa.Respond(requestBytes, corruptSignature))
+            };
+        }
+    };
+
+    [Fact]
+    public async Task RequestTimestampAsync_SignedResponse_ShouldReturnTokenAndTsaCertificate()
+    {
+        using var tsa = new TestTimestampAuthority();
+        var client = CreateClient(RespondWith(tsa));
+        var hash = SHA256.HashData(new byte[] { 1, 2, 3 });
+
+        var result = await client.RequestTimestampAsync(hash, HashAlgorithmName.SHA256);
+
+        result.TokenBytes.Should().NotBeEmpty();
+        result.TsaCertificate!.Thumbprint.Should().Be(tsa.Certificate.Thumbprint);
+    }
+
+    [Fact]
+    public async Task RequestTimestampAsync_ForgedSignature_ShouldThrowTimestampAuthorityException()
+    {
+        // Status, imprint and nonce all check out — only the CMS signature is wrong.
+        // Rfc3161TimestampRequest.ProcessResponse rejects it; this pins that STRIDE T-4
+        // keeps resting on it.
+        using var tsa = new TestTimestampAuthority();
+        var client = CreateClient(RespondWith(tsa, corruptSignature: true));
+        var hash = SHA256.HashData(new byte[] { 1, 2, 3 });
+
+        var act = () => client.RequestTimestampAsync(hash, HashAlgorithmName.SHA256);
+
+        await act.Should().ThrowAsync<TimestampAuthorityException>();
+    }
+
+    [Fact]
+    public async Task RequestTimestampAsync_ForgedSignatureFromFirstUrl_ShouldFallBackToNext()
+    {
+        using var tsa = new TestTimestampAuthority();
+        var options = new AsicTimestampOptions
+        {
+            TimestampAuthorityUrls = ["http://localhost/forged", "http://localhost/good"]
+        };
+        var handler = new MockHttpMessageHandler
+        {
+            SendAsyncFunc = async (req, ct) =>
+            {
+                var requestBytes = await req.Content!.ReadAsByteArrayAsync(ct);
+                var forged = req.RequestUri!.ToString().Contains("forged");
+                return new HttpResponseMessage(HttpStatusCode.OK)
+                {
+                    Content = new ByteArrayContent(tsa.Respond(requestBytes, corruptSignature: forged))
+                };
+            }
+        };
+        var client = new TsaClient(new HttpClient(handler), options);
+
+        var result = await client.RequestTimestampAsync(
+            SHA256.HashData(new byte[] { 1, 2, 3 }), HashAlgorithmName.SHA256);
+
+        result.TimestampAuthorityUrl.Should().Be("http://localhost/good");
+    }
+
     [Fact]
     public async Task RequestTimestampAsync_HttpError_ShouldThrowTimestampAuthorityException()
     {

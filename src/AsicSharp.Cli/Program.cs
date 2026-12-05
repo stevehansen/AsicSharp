@@ -285,8 +285,6 @@ internal static class Program
             {
                 var result = await asicService.RenewFileAsync(file.FullName, ctx.GetCancellationToken());
 
-                File.WriteAllBytes(file.FullName, result.ContainerBytes);
-
                 Console.WriteLine($"✓ Renewed:    {result.Timestamp:O}");
                 Console.WriteLine($"  Token hash: {result.DataHash}");
                 Console.WriteLine($"  Output:     {file.FullName}");
