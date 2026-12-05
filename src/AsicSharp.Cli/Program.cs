@@ -71,13 +71,12 @@ internal static class Program
             var defaultExt = isExtended ? AsicConstants.ExtensionExtended : AsicConstants.Extension;
             var outputPath = output?.FullName ?? files[0].FullName + defaultExt;
 
-            var hashAlgorithm = algorithm.ToUpperInvariant() switch
+            if (ParseAlgorithm(algorithm) is not { } hashAlgorithm)
             {
-                "SHA256" => System.Security.Cryptography.HashAlgorithmName.SHA256,
-                "SHA384" => System.Security.Cryptography.HashAlgorithmName.SHA384,
-                "SHA512" => System.Security.Cryptography.HashAlgorithmName.SHA512,
-                _ => throw new ArgumentException($"Unsupported algorithm: {algorithm}")
-            };
+                Console.Error.WriteLine($"Error: Unsupported algorithm: {algorithm} (use SHA256, SHA384 or SHA512)");
+                ctx.ExitCode = 1;
+                return;
+            }
 
             using var services = BuildServiceProvider(tsaUrls, hashAlgorithm);
             var asicService = services.GetRequiredService<IAsicService>();
@@ -86,7 +85,7 @@ internal static class Program
             Console.WriteLine($"Format:       {format}");
             foreach (var file in files)
                 Console.WriteLine($"Timestamping: {file.FullName}");
-            Console.WriteLine($"TSA:          {string.Join(", ", tsaUrls ?? [WellKnownTsa.DigiCert])}");
+            Console.WriteLine($"TSA:          {DescribeTsa(tsaUrls)}");
             Console.WriteLine($"Algorithm:    {hashAlgorithm.Name}");
             Console.WriteLine();
 
@@ -164,7 +163,17 @@ internal static class Program
             Console.WriteLine($"Verifying: {file.FullName}");
             Console.WriteLine();
 
-            var result = asicService.VerifyFile(file.FullName);
+            AsicVerifyResult result;
+            try
+            {
+                result = asicService.VerifyFile(file.FullName);
+            }
+            catch (Exception ex)
+            {
+                Console.Error.WriteLine($"Error: {ex.Message}");
+                ctx.ExitCode = 1;
+                return;
+            }
 
             if (verbose)
             {
@@ -179,7 +188,7 @@ internal static class Program
 
             if (result.IsValid)
             {
-                Console.WriteLine($"✓ VALID");
+                Console.WriteLine("✓ VALID (unaltered since timestamped; TSA certificate trust not evaluated)");
                 if (result.FileNames is { Count: > 1 })
                 {
                     Console.WriteLine($"  Files:      {string.Join(", ", result.FileNames)}");
@@ -265,19 +274,18 @@ internal static class Program
                 return;
             }
 
-            var hashAlgorithm = algorithm.ToUpperInvariant() switch
+            if (ParseAlgorithm(algorithm) is not { } hashAlgorithm)
             {
-                "SHA256" => System.Security.Cryptography.HashAlgorithmName.SHA256,
-                "SHA384" => System.Security.Cryptography.HashAlgorithmName.SHA384,
-                "SHA512" => System.Security.Cryptography.HashAlgorithmName.SHA512,
-                _ => throw new ArgumentException($"Unsupported algorithm: {algorithm}")
-            };
+                Console.Error.WriteLine($"Error: Unsupported algorithm: {algorithm} (use SHA256, SHA384 or SHA512)");
+                ctx.ExitCode = 1;
+                return;
+            }
 
             using var services = BuildServiceProvider(tsaUrls, hashAlgorithm);
             var asicService = services.GetRequiredService<IAsicService>();
 
             Console.WriteLine($"Renewing:   {file.FullName}");
-            Console.WriteLine($"TSA:        {string.Join(", ", tsaUrls ?? [WellKnownTsa.DigiCert])}");
+            Console.WriteLine($"TSA:        {DescribeTsa(tsaUrls)}");
             Console.WriteLine($"Algorithm:  {hashAlgorithm.Name}");
             Console.WriteLine();
 
@@ -368,6 +376,19 @@ internal static class Program
 
         return cmd;
     }
+
+    private static System.Security.Cryptography.HashAlgorithmName? ParseAlgorithm(string algorithm) =>
+        algorithm.ToUpperInvariant() switch
+        {
+            "SHA256" => System.Security.Cryptography.HashAlgorithmName.SHA256,
+            "SHA384" => System.Security.Cryptography.HashAlgorithmName.SHA384,
+            "SHA512" => System.Security.Cryptography.HashAlgorithmName.SHA512,
+            _ => null
+        };
+
+    /// <summary>The TSA list as BuildServiceProvider will configure it, for display.</summary>
+    private static string DescribeTsa(string[]? tsaUrls) =>
+        tsaUrls is { Length: > 0 } ? string.Join(", ", tsaUrls) : WellKnownTsa.DigiCert;
 
     private static ServiceProvider BuildServiceProvider(
         string[]? tsaUrls = null,

@@ -14,7 +14,7 @@ Turning a hash into a TSA-signed token — the only part of this library that ta
 - **Only a hash leaves the process.** Never add a path that posts content to a TSA.
 - **The `(hash, algorithm)` pair is caller-supplied and unchecked** — a mismatch surfaces much later as a verification hash mismatch.
 - **`TimestampAuthorityUrls` replaces `TimestampAuthorityUrl` entirely when non-empty** — not appended. The CLI sets both on purpose.
-- **Fallback triggers on `HttpRequestException` and `TimestampAuthorityException` only.** Anything else — including timeout cancellation — aborts the whole walk. The last failure is thrown only after every URL fails.
+- **Every TSA failure — connection, HTTP status, bad response, `HttpClient.Timeout` — falls through to the next URL** as `TimestampAuthorityException`; only the caller's own cancellation aborts the walk. The last failure is thrown only after every URL fails.
 - **Nonce replay protection is enforced by `Rfc3161TimestampRequest.ProcessResponse`**, not by our code. Don't bypass it.
 - **`RequestSignerCertificates` must stay true for offline verification** — without the embedded chain there is no TSA certificate to recover.
 - **The stored token is `token.AsSignedCms().Encode()`**, not the raw HTTP body — renewal hashes exactly these bytes.

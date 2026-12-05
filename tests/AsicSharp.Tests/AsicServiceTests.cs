@@ -523,6 +523,67 @@ public class AsicServiceTests
         verifyResult.TimestampChain!.Select(e => e.EntryName).Should().Equal(ChainAfterOneRenewal);
     }
 
+    [Theory]
+    [InlineData("META-INF/custom.tst")]
+    [InlineData("META-INF/timestamp-001.tst")]
+    public async Task RenewAsync_WithUnrecognizedTstBesideTheChain_ShouldRefuse(string foreignEntry)
+    {
+        SetupMockTsa();
+        var created = await _service.CreateAsync(Encoding.UTF8.GetBytes("foreign"), "test.txt");
+        var withForeign = AddZipEntry(created.ContainerBytes, foreignEntry, "not a chain link");
+
+        await _service.Awaiting(s => s.RenewAsync(withForeign))
+            .Should().ThrowAsync<InvalidAsicContainerException>().WithMessage($"*{foreignEntry}*");
+    }
+
+    [Fact]
+    public async Task Verify_TimestampOneSuffix_ShouldSortAfterTheOriginal()
+    {
+        SetupMockTsa();
+        var created = await _service.CreateAsync(Encoding.UTF8.GetBytes("tie"), "test.txt");
+        var withTie = AddZipEntry(created.ContainerBytes, "META-INF/timestamp-001.tst", "x");
+
+        var result = _service.Verify(withTie);
+
+        result.TimestampChain!.Select(e => e.EntryName)
+            .Should().Equal("META-INF/timestamp.tst", "META-INF/timestamp-001.tst");
+    }
+
+    [Fact]
+    public async Task NestedTstEntry_ShouldNotJoinTheChain()
+    {
+        SetupMockTsa();
+        var created = await _service.CreateAsync(Encoding.UTF8.GetBytes("nested"), "test.txt");
+        var withNested = AddZipEntry(created.ContainerBytes, "META-INF/sub/timestamp.tst", "x");
+
+        var renewed = await _service.RenewAsync(withNested);
+        var result = _service.Verify(renewed.ContainerBytes);
+
+        result.TimestampChain!.Select(e => e.EntryName).Should().Equal(ChainAfterOneRenewal);
+    }
+
+    [Fact]
+    public async Task RenewAsync_LoneTokenWithNonStandardName_ShouldChainFromIt()
+    {
+        SetupMockTsa();
+        var created = await _service.CreateExtendedAsync([("a.txt", Encoding.UTF8.GetBytes("lone"))]);
+        using var ms = new MemoryStream();
+        ms.Write(created.ContainerBytes);
+        using (var zip = new ZipArchive(ms, ZipArchiveMode.Update, leaveOpen: true))
+        {
+            var original = zip.GetEntry("META-INF/timestamp.tst")!;
+            var token = ReadAll(original);
+            original.Delete();
+            using var stream = zip.CreateEntry("META-INF/timestamp001.tst").Open();
+            stream.Write(token);
+        }
+
+        var renewed = await _service.RenewAsync(ms.ToArray());
+
+        using var result = new ZipArchive(new MemoryStream(renewed.ContainerBytes), ZipArchiveMode.Read);
+        result.GetEntry("META-INF/timestamp-002.tst").Should().NotBeNull();
+    }
+
     [Fact]
     public async Task RenewAsync_SecondRenewal_ShouldCoverTheNewestToken()
     {

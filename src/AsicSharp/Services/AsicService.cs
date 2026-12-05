@@ -891,6 +891,17 @@ public sealed class AsicService : IAsicService
             if (tsEntries.Count == 0)
                 throw new InvalidAsicContainerException("No timestamp token found in container — cannot renew.");
 
+            // An entry outside the timestamp / timestamp-NNN convention sorts last, so the new
+            // token would cover it while being named — and verified — as if it followed the
+            // highest recognized link. Refuse rather than build a chain that cannot verify. A lone
+            // token is unambiguous whatever its name (ASiC-E allows "*timestamp*.tst").
+            var foreign = tsEntries.Count == 1
+                ? null
+                : tsEntries.FirstOrDefault(e => GetTimestampSequence(e.FullName) == null);
+            if (foreign != null)
+                throw new InvalidAsicContainerException(
+                    $"Cannot renew: '{foreign.FullName}' is not part of a recognizable timestamp chain.");
+
             // The archive timestamp must cover the newest token — the last link in the chain.
             var latestEntry = tsEntries[^1];
             latestEntryName = latestEntry.FullName;
@@ -1839,13 +1850,15 @@ public sealed class AsicService : IAsicService
     }
 
     /// <summary>
-    /// Find all .tst files in META-INF/.
+    /// Find all .tst files directly in META-INF/ (not in subfolders).
     /// </summary>
     private static List<ZipArchiveEntry> GetTimestampEntries(ZipArchive zip)
     {
+        const string prefix = AsicConstants.MetaInfDir + "/";
         return zip.Entries
             .Where(e =>
-                e.FullName.StartsWith(AsicConstants.MetaInfDir + "/", StringComparison.OrdinalIgnoreCase) &&
+                e.FullName.StartsWith(prefix, StringComparison.OrdinalIgnoreCase) &&
+                e.FullName.IndexOf('/', prefix.Length) < 0 &&
                 e.FullName.EndsWith(AsicConstants.TimestampExtension, StringComparison.OrdinalIgnoreCase))
             .ToList();
     }
@@ -1872,7 +1885,8 @@ public sealed class AsicService : IAsicService
 
     /// <summary>
     /// The chain position encoded in a timestamp entry name: 1 for the original "timestamp.tst",
-    /// N for an archive "timestamp-NNN.tst". Null when the name follows neither convention.
+    /// N ≥ 2 for an archive "timestamp-NNN.tst". Null when the name follows neither convention —
+    /// including "timestamp-001.tst", which would otherwise tie with the original.
     /// </summary>
     private static int? GetTimestampSequence(string entryName)
     {
@@ -1887,7 +1901,7 @@ public sealed class AsicService : IAsicService
                 System.Globalization.NumberStyles.None,
                 System.Globalization.CultureInfo.InvariantCulture,
                 out var sequence) &&
-            sequence > 0)
+            sequence > 1)
         {
             return sequence;
         }
