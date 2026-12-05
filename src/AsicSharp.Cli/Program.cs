@@ -332,6 +332,14 @@ internal static class Program
                 var containerBytes = File.ReadAllBytes(file.FullName);
                 var files = asicService.ExtractAll(containerBytes);
 
+                // ExtractAll already returns bare leaf names; checking every name before the
+                // first write keeps the CLI safe if that contract ever loosens, and never
+                // leaves a half-extracted folder behind.
+                var unsafeName = files.Select(f => f.FileName).FirstOrDefault(n =>
+                    n.Length == 0 || n is "." or ".." || n.IndexOfAny(['/', '\\', Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar]) >= 0);
+                if (unsafeName != null)
+                    throw new InvalidOperationException($"Refusing to extract an entry that is not a plain file name: '{unsafeName}'.");
+
                 Directory.CreateDirectory(outputDir);
                 foreach (var (fileName, data) in files)
                 {

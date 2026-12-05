@@ -32,6 +32,7 @@ public class TimestampAuthorityException : AsicTimestampException
 public class InvalidAsicContainerException : AsicTimestampException
 {
     public InvalidAsicContainerException(string message) : base(message) { }
+    public InvalidAsicContainerException(string message, Exception innerException) : base(message, innerException) { }
 }
 
 /// <summary>

@@ -409,7 +409,7 @@ public sealed class AsicService : IAsicService
 
         // First pass hashes the payload in chunks; the second writes it into the ZIP. That is
         // why the input must seek: the TSA needs the hash before any byte can be written.
-        var hash = AsicCrypto.ComputeHash(data, _options.HashAlgorithm);
+        var hash = await AsicCrypto.ComputeHashAsync(data, _options.HashAlgorithm, cancellationToken);
         var hashHex = ToHexString(hash);
 
         var tsResult = await _tsaClient.RequestTimestampAsync(
@@ -417,6 +417,9 @@ public sealed class AsicService : IAsicService
 
         data.Seek(dataStart, SeekOrigin.Begin);
 
+        // Over a seekable output ZipArchive back-patches each local header, so mimetype gets
+        // the plain fixed header ETSI expects. A forward-only output forces data descriptors
+        // (general-purpose bit 3) on every entry; nothing can avoid that without seeking.
         var counting = new CountingStream(output);
         using (var zip = new ZipArchive(counting, ZipArchiveMode.Create, leaveOpen: true))
         {
@@ -456,15 +459,11 @@ public sealed class AsicService : IAsicService
         RequireSeekable(container, nameof(container));
         RequireWritable(output, nameof(output));
 
-        using var zip = new ZipArchive(container, ZipArchiveMode.Read, leaveOpen: true);
+        using var zip = OpenZip(container, leaveOpen: true);
         var dataEntry = FindCoveredDataEntries(zip).FirstOrDefault()
             ?? throw new InvalidAsicContainerException("No data file found in container.");
 
-        // Sanitize entry name to prevent path traversal (Zip Slip)
-        var fileName = Path.GetFileName(dataEntry.FullName);
-        if (string.IsNullOrEmpty(fileName))
-            throw new InvalidAsicContainerException("Data entry has an invalid file name.");
-
+        var fileName = SafeExtractName(dataEntry);
         ValidateEntrySize(dataEntry);
 
         using var entryStream = dataEntry.Open();
@@ -478,6 +477,8 @@ public sealed class AsicService : IAsicService
         string fileName,
         CancellationToken cancellationToken = default)
     {
+        _ = data ?? throw new ArgumentNullException(nameof(data));
+
         using var ms = new MemoryStream();
         await data.CopyToAsync(ms, 81920, cancellationToken);
         return await CreateAsync(ms.ToArray(), fileName, cancellationToken);
@@ -511,7 +512,7 @@ public sealed class AsicService : IAsicService
     {
         RequireSeekable(container, nameof(container));
 
-        return VerifyContainer(() => new ZipArchive(container, ZipArchiveMode.Read, leaveOpen: true));
+        return VerifyContainer(() => OpenZip(container, leaveOpen: true));
     }
 
     /// <summary>
@@ -720,9 +721,9 @@ public sealed class AsicService : IAsicService
             {
                 IsValid = allPassed,
                 Timestamp = timestamp,
-                FileName = Path.GetFileName(dataEntry.FullName),
+                FileName = LeafName(dataEntry.FullName),
                 DataBytes = dataBytes,
-                FileNames = [Path.GetFileName(dataEntry.FullName)],
+                FileNames = [LeafName(dataEntry.FullName)],
                 TsaCertificate = tsaCert,
                 SigningCertificate = signingCert,
                 HashAlgorithm = hashAlgorithm ?? _options.HashAlgorithm.Name,
@@ -732,7 +733,7 @@ public sealed class AsicService : IAsicService
                 Error = allPassed ? null : string.Join("; ", steps.Where(s => !s.Passed).Select(s => s.Detail))
             };
         }
-        catch (InvalidDataException)
+        catch (Exception ex) when (ex is InvalidDataException || ex.InnerException is InvalidDataException)
         {
             return FailResult("Invalid ZIP archive", steps);
         }
@@ -756,11 +757,7 @@ public sealed class AsicService : IAsicService
         var dataEntry = FindCoveredDataEntries(zip).FirstOrDefault()
             ?? throw new InvalidAsicContainerException("No data file found in container.");
 
-        // Sanitize entry name to prevent path traversal (Zip Slip)
-        var fileName = Path.GetFileName(dataEntry.FullName);
-        if (string.IsNullOrEmpty(fileName))
-            throw new InvalidAsicContainerException("Data entry has an invalid file name.");
-
+        var fileName = SafeExtractName(dataEntry);
         ValidateEntrySize(dataEntry);
         return (fileName, ReadEntryBytes(dataEntry));
     }
@@ -859,12 +856,16 @@ public sealed class AsicService : IAsicService
             throw new InvalidAsicContainerException("No data files found in container.");
 
         var result = new List<(string, byte[])>(dataEntries.Count);
+        var names = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
         foreach (var entry in dataEntries)
         {
-            // Sanitize entry name to prevent path traversal (Zip Slip)
-            var fileName = Path.GetFileName(entry.FullName);
-            if (string.IsNullOrEmpty(fileName))
-                throw new InvalidAsicContainerException("Data entry has an invalid file name.");
+            var fileName = SafeExtractName(entry);
+
+            // Entries in different folders can flatten to one name; writing both would let
+            // the second silently replace the first on disk.
+            if (!names.Add(fileName))
+                throw new InvalidAsicContainerException(
+                    $"Data entries flatten to the same file name: '{fileName}'.");
 
             ValidateEntrySize(entry);
             result.Add((fileName, ReadEntryBytes(entry)));
@@ -930,6 +931,8 @@ public sealed class AsicService : IAsicService
         Stream container,
         CancellationToken cancellationToken = default)
     {
+        _ = container ?? throw new ArgumentNullException(nameof(container));
+
         using var ms = new MemoryStream();
         await container.CopyToAsync(ms, 81920, cancellationToken);
         return await RenewAsync(ms.ToArray(), cancellationToken);
@@ -1074,37 +1077,77 @@ public sealed class AsicService : IAsicService
     }
 
     /// <summary>
-    /// Counts the bytes passing through to the wrapped stream, so a streaming create can
-    /// report the container's size without requiring the output to be seekable.
+    /// Reports the container's size without requiring the output to be seekable. It is
+    /// exactly as seekable as the wrapped stream, positioned relative to where writing began,
+    /// and <see cref="BytesWritten"/> is the furthest point written — so back-patching a
+    /// header never counts twice.
     /// </summary>
     private sealed class CountingStream : Stream
     {
         private readonly Stream _inner;
+        private readonly long _origin;
+        private long _position;
 
-        public CountingStream(Stream inner) => _inner = inner;
+        public CountingStream(Stream inner)
+        {
+            _inner = inner;
+            _origin = inner.CanSeek ? inner.Position : 0;
+        }
 
         public long BytesWritten { get; private set; }
 
         public override bool CanRead => false;
-        public override bool CanSeek => false;
+        public override bool CanSeek => _inner.CanSeek;
         public override bool CanWrite => true;
-        public override long Length => throw new NotSupportedException();
+        public override long Length => CanSeek ? _inner.Length - _origin : throw new NotSupportedException();
 
         public override long Position
         {
-            get => BytesWritten;
-            set => throw new NotSupportedException();
+            get => _position;
+            set => Seek(value, SeekOrigin.Begin);
+        }
+
+        public override long Seek(long offset, SeekOrigin origin)
+        {
+            if (!CanSeek)
+                throw new NotSupportedException();
+            var target = origin switch
+            {
+                SeekOrigin.Begin => _origin + offset,
+                SeekOrigin.Current => _origin + _position + offset,
+                _ => _inner.Length + offset
+            };
+            _position = _inner.Seek(target, SeekOrigin.Begin) - _origin;
+            return _position;
         }
 
         public override void Write(byte[] buffer, int offset, int count)
         {
             _inner.Write(buffer, offset, count);
-            BytesWritten += count;
+            Advance(count);
+        }
+
+        public override async Task WriteAsync(byte[] buffer, int offset, int count, CancellationToken cancellationToken)
+        {
+            await _inner.WriteAsync(buffer.AsMemory(offset, count), cancellationToken).ConfigureAwait(false);
+            Advance(count);
+        }
+
+        public override async ValueTask WriteAsync(ReadOnlyMemory<byte> buffer, CancellationToken cancellationToken = default)
+        {
+            await _inner.WriteAsync(buffer, cancellationToken).ConfigureAwait(false);
+            Advance(buffer.Length);
+        }
+
+        private void Advance(int count)
+        {
+            _position += count;
+            BytesWritten = Math.Max(BytesWritten, _position);
         }
 
         public override void Flush() => _inner.Flush();
+        public override Task FlushAsync(CancellationToken cancellationToken) => _inner.FlushAsync(cancellationToken);
         public override int Read(byte[] buffer, int offset, int count) => throw new NotSupportedException();
-        public override long Seek(long offset, SeekOrigin origin) => throw new NotSupportedException();
         public override void SetLength(long value) => throw new NotSupportedException();
     }
 
@@ -1263,9 +1306,22 @@ public sealed class AsicService : IAsicService
                 paramName);
     }
 
-    private static ZipArchive OpenZip(byte[] bytes)
+    private static ZipArchive OpenZip(byte[] bytes) => OpenZip(new MemoryStream(bytes), leaveOpen: false);
+
+    /// <summary>
+    /// Opens an archive for reading, reporting a non-ZIP input as
+    /// <see cref="InvalidAsicContainerException"/> so callers need catch only the library's own hierarchy.
+    /// </summary>
+    private static ZipArchive OpenZip(Stream stream, bool leaveOpen)
     {
-        return new ZipArchive(new MemoryStream(bytes), ZipArchiveMode.Read);
+        try
+        {
+            return new ZipArchive(stream, ZipArchiveMode.Read, leaveOpen);
+        }
+        catch (InvalidDataException ex)
+        {
+            throw new InvalidAsicContainerException($"Not a valid ZIP archive: {ex.Message}", ex);
+        }
     }
 
     private static byte[] BuildExtendedContainer(
@@ -1631,12 +1687,35 @@ public sealed class AsicService : IAsicService
         };
     }
 
-    private static ZipArchiveEntry? FindDataEntry(ZipArchive zip)
+    private static ZipArchiveEntry? FindDataEntry(ZipArchive zip) => zip.Entries.FirstOrDefault(IsDataEntry);
+
+    /// <summary>
+    /// A data entry is any file entry outside the ETSI-reserved names. Directory entries
+    /// (a trailing separator) carry no bytes and are never data.
+    /// </summary>
+    private static bool IsDataEntry(ZipArchiveEntry e) =>
+        !string.Equals(e.FullName, AsicConstants.MimeTypeEntryName, StringComparison.OrdinalIgnoreCase) &&
+        !e.FullName.StartsWith(AsicConstants.MetaInfDir + "/", StringComparison.OrdinalIgnoreCase) &&
+        !e.FullName.StartsWith(AsicConstants.MetaInfDir + "\\", StringComparison.OrdinalIgnoreCase) &&
+        !e.FullName.EndsWith('/') && !e.FullName.EndsWith('\\');
+
+    /// <summary>
+    /// The last path segment of an entry name, splitting on both separators whatever the OS
+    /// (<see cref="Path.GetFileName(string)"/> ignores <c>\</c> on Linux).
+    /// </summary>
+    private static string LeafName(string entryName) =>
+        entryName.Substring(entryName.LastIndexOfAny(['/', '\\']) + 1);
+
+    /// <summary>
+    /// The name an entry may be extracted under: its leaf name, refused when it could
+    /// address anything but a file in the target folder (Zip Slip).
+    /// </summary>
+    private static string SafeExtractName(ZipArchiveEntry entry)
     {
-        return zip.Entries.FirstOrDefault(e =>
-            !string.Equals(e.FullName, AsicConstants.MimeTypeEntryName, StringComparison.OrdinalIgnoreCase) &&
-            !e.FullName.StartsWith(AsicConstants.MetaInfDir + "/", StringComparison.OrdinalIgnoreCase) &&
-            !e.FullName.StartsWith(AsicConstants.MetaInfDir + "\\", StringComparison.OrdinalIgnoreCase));
+        var name = LeafName(entry.FullName);
+        if (name.Length == 0 || name == "." || name == "..")
+            throw new InvalidAsicContainerException($"Data entry has an invalid file name: '{entry.FullName}'.");
+        return name;
     }
 
     /// <summary>
@@ -1708,14 +1787,7 @@ public sealed class AsicService : IAsicService
         return null;
     }
 
-    private static List<ZipArchiveEntry> FindDataEntries(ZipArchive zip)
-    {
-        return zip.Entries.Where(e =>
-            !string.Equals(e.FullName, AsicConstants.MimeTypeEntryName, StringComparison.OrdinalIgnoreCase) &&
-            !e.FullName.StartsWith(AsicConstants.MetaInfDir + "/", StringComparison.OrdinalIgnoreCase) &&
-            !e.FullName.StartsWith(AsicConstants.MetaInfDir + "\\", StringComparison.OrdinalIgnoreCase))
-            .ToList();
-    }
+    private static List<ZipArchiveEntry> FindDataEntries(ZipArchive zip) => zip.Entries.Where(IsDataEntry).ToList();
 
     private static string ReadEntry(ZipArchiveEntry entry)
     {
@@ -1763,6 +1835,9 @@ public sealed class AsicService : IAsicService
     {
         if (fileName.Contains('/') || fileName.Contains('\\'))
             throw new ArgumentException("File name cannot contain path separators.", nameof(fileName));
+
+        if (fileName is "." or "..")
+            throw new ArgumentException("File name cannot be '.' or '..'.", nameof(fileName));
 
         if (string.Equals(fileName, AsicConstants.MimeTypeEntryName, StringComparison.OrdinalIgnoreCase))
             throw new ArgumentException("File name cannot be 'mimetype'.", nameof(fileName));
