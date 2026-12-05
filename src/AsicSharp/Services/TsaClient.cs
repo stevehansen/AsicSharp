@@ -118,6 +118,30 @@ public sealed class TsaClient : ITsaClient
                 $"All TSA URLs failed. Last error: {lastException?.Message}", lastException!);
     }
 
+    /// <summary>
+    /// Posts the request, reporting connection failures and <see cref="HttpClient.Timeout"/>
+    /// as <see cref="TimestampAuthorityException"/> so the caller falls through to the next
+    /// TSA. Only the caller's own cancellation escapes as <see cref="OperationCanceledException"/>.
+    /// </summary>
+    private async Task<HttpResponseMessage> PostAsync(
+        string tsaUrl, HttpContent content, CancellationToken cancellationToken)
+    {
+        try
+        {
+            return await _httpClient.PostAsync(tsaUrl, content, cancellationToken);
+        }
+        catch (HttpRequestException ex)
+        {
+            throw new TimestampAuthorityException(
+                $"Failed to connect to TSA at {tsaUrl}: {ex.Message}", ex);
+        }
+        catch (OperationCanceledException ex) when (!cancellationToken.IsCancellationRequested)
+        {
+            throw new TimestampAuthorityException(
+                $"TSA at {tsaUrl} did not respond within {_httpClient.Timeout.TotalSeconds:0.#} s", ex);
+        }
+    }
+
     private async Task<TimestampResult> RequestTimestampFromUrlAsync(
         byte[] hash,
         HashAlgorithmName hashAlgorithm,
@@ -148,16 +172,7 @@ public sealed class TsaClient : ITsaClient
         using var content = new ByteArrayContent(requestBytes);
         content.Headers.ContentType = new MediaTypeHeaderValue("application/timestamp-query");
 
-        HttpResponseMessage response;
-        try
-        {
-            response = await _httpClient.PostAsync(tsaUrl, content, cancellationToken);
-        }
-        catch (HttpRequestException ex)
-        {
-            throw new TimestampAuthorityException(
-                $"Failed to connect to TSA at {tsaUrl}: {ex.Message}", ex);
-        }
+        using var response = await PostAsync(tsaUrl, content, cancellationToken);
 
         if (!response.IsSuccessStatusCode)
         {
