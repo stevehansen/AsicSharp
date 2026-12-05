@@ -1902,7 +1902,10 @@ public class AsicServiceTests
     }
 
     /// <summary>Rebuilds a container with one entry's content replaced, order preserved.</summary>
-    private static byte[] ReplaceEntry(byte[] containerBytes, string entryName, string content)
+    private static byte[] ReplaceEntry(byte[] containerBytes, string entryName, string content) =>
+        ReplaceEntry(containerBytes, entryName, Encoding.UTF8.GetBytes(content));
+
+    private static byte[] ReplaceEntry(byte[] containerBytes, string entryName, byte[] content)
     {
         using var source = new ZipArchive(new MemoryStream(containerBytes), ZipArchiveMode.Read);
         using var ms = new MemoryStream();
@@ -1912,7 +1915,8 @@ public class AsicServiceTests
             {
                 if (entry.FullName == entryName)
                 {
-                    AddEntry(target, entryName, content);
+                    using var replaced = target.CreateEntry(entryName).Open();
+                    replaced.Write(content);
                     continue;
                 }
 
@@ -1924,6 +1928,132 @@ public class AsicServiceTests
         }
 
         return ms.ToArray();
+    }
+
+    #endregion
+
+    #region Verification with real tokens (in-memory TSA)
+
+    [Fact]
+    public async Task Verify_TokenHashAlgorithmDiffersFromOptions_ShouldReportDataHashInTokenAlgorithm()
+    {
+        using var tsa = new TestTimestampAuthority();
+        var sha512Options = new AsicTimestampOptions { HashAlgorithm = HashAlgorithmName.SHA512 };
+        var creator = new AsicService(tsa.CreateClient(sha512Options), sha512Options);
+        var data = Encoding.UTF8.GetBytes("hash algorithm follows the token");
+        var created = await creator.CreateAsync(data, "doc.txt");
+
+        var verifier = new AsicService(tsa.CreateClient(), new AsicTimestampOptions()); // SHA-256 default
+        var result = verifier.Verify(created.ContainerBytes);
+
+        result.IsValid.Should().BeTrue();
+        result.HashAlgorithm.Should().Be("SHA512");
+        result.DataHash.Should().BeEquivalentTo(Convert.ToHexString(SHA512.HashData(data)));
+    }
+
+    [Fact]
+    public async Task Verify_TokenWithTrailingBytes_ShouldFailDecode()
+    {
+        using var tsa = new TestTimestampAuthority();
+        var service = new AsicService(tsa.CreateClient(), _options);
+        var created = await service.CreateAsync(Encoding.UTF8.GetBytes("trailing"), "doc.txt");
+
+        using var zip = new ZipArchive(new MemoryStream(created.ContainerBytes), ZipArchiveMode.Read);
+        var token = ReadAll(zip.GetEntry(AsicConstants.TimestampEntryPath)!);
+        var tampered = ReplaceEntry(created.ContainerBytes, AsicConstants.TimestampEntryPath, [.. token, 0x00]);
+
+        var result = service.Verify(tampered);
+
+        result.IsValid.Should().BeFalse();
+        result.Steps.Should().Contain(s => s.Name == "Timestamp token decode" && !s.Passed
+            && s.Detail!.Contains("trailing", StringComparison.Ordinal));
+    }
+
+    [Fact]
+    public async Task Verify_TokenWithUnknownHashAlgorithm_ShouldFailDecodeWithoutThrowing()
+    {
+        using var tsa = new TestTimestampAuthority();
+        var service = new AsicService(tsa.CreateClient(), _options);
+        var created = await service.CreateAsync(Encoding.UTF8.GetBytes("unknown oid"), "doc.txt");
+        var token = tsa.IssueToken(new byte[32], new Oid("1.2.3.4.5"));
+        var tampered = ReplaceEntry(created.ContainerBytes, AsicConstants.TimestampEntryPath, token);
+
+        var result = service.Verify(tampered);
+
+        result.IsValid.Should().BeFalse();
+        result.Steps.Should().Contain(s => s.Name == "Timestamp token decode" && !s.Passed);
+    }
+
+    [Fact]
+    public async Task Verify_ModifiedData_ShouldFailHashButKeepTsaSignatureValid()
+    {
+        using var tsa = new TestTimestampAuthority();
+        var service = new AsicService(tsa.CreateClient(), _options);
+        var created = await service.CreateAsync(Encoding.UTF8.GetBytes("original"), "doc.txt");
+        var tampered = TamperDataFileInContainer(created.ContainerBytes, "doc.txt", "modified");
+
+        var result = service.Verify(tampered);
+
+        result.IsValid.Should().BeFalse();
+        result.Steps.Should().Contain(s => s.Name == "Timestamp signature" && s.Passed);
+        FailedStepNames(result).Should().Equal("Data hash match");
+    }
+
+    #endregion
+
+    #region ASiCManifest URI and digest interop
+
+    [Fact]
+    public async Task CreateExtendedAsync_FileNameWithSpace_ShouldPercentEncodeManifestUriAndVerify()
+    {
+        SetupMockTsa();
+        var created = await _service.CreateExtendedAsync([("my file.txt", Encoding.UTF8.GetBytes("spaced"))]);
+
+        using (var zip = new ZipArchive(new MemoryStream(created.ContainerBytes), ZipArchiveMode.Read))
+        {
+            var manifest = Encoding.UTF8.GetString(ReadAll(zip.GetEntry(AsicConstants.AsicManifestEntryPath)!));
+            manifest.Should().Contain("URI=\"my%20file.txt\"");
+            zip.GetEntry("my file.txt").Should().NotBeNull();
+        }
+
+        var result = _service.Verify(created.ContainerBytes);
+        result.Steps.Should().Contain(s => s.Name == "Data file: my file.txt" && s.Passed);
+        result.UnreferencedFileNames.Should().BeNullOrEmpty();
+    }
+
+    [Fact]
+    public async Task Verify_AsicE_LiteralUnencodedUri_ShouldStillResolve()
+    {
+        SetupMockTsa();
+        var created = await _service.CreateExtendedAsync([("my file.txt", Encoding.UTF8.GetBytes("spaced"))]);
+        var legacy = RewriteManifest(created.ContainerBytes, m => m.Replace("my%20file.txt", "my file.txt", StringComparison.Ordinal));
+
+        var result = _service.Verify(legacy);
+
+        result.Steps.Should().Contain(s => s.Name == "Data file: my file.txt" && s.Passed);
+    }
+
+    [Fact]
+    public async Task Verify_AsicE_DigestValueWithWhitespace_ShouldMatch()
+    {
+        SetupMockTsa();
+        var created = await _service.CreateExtendedAsync([("a.txt", Encoding.UTF8.GetBytes("wrapped digest"))]);
+        var wrapped = RewriteManifest(created.ContainerBytes, m =>
+        {
+            var start = m.IndexOf("DigestValue>", StringComparison.Ordinal) + "DigestValue>".Length;
+            return m.Insert(start + 10, "\n  ").Insert(start, "\n  ");
+        });
+
+        var result = _service.Verify(wrapped);
+
+        result.Steps.Should().Contain(s => s.Name == "Data file: a.txt" && s.Passed);
+    }
+
+    private static byte[] RewriteManifest(byte[] containerBytes, Func<string, string> rewrite)
+    {
+        using var zip = new ZipArchive(new MemoryStream(containerBytes), ZipArchiveMode.Read);
+        var manifest = Encoding.UTF8.GetString(ReadAll(zip.GetEntry(AsicConstants.AsicManifestEntryPath)!));
+        return ReplaceEntry(containerBytes, AsicConstants.AsicManifestEntryPath, rewrite(manifest));
     }
 
     #endregion
