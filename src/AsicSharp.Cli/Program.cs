@@ -333,9 +333,14 @@ internal static class Program
                 var files = asicService.ExtractAll(containerBytes);
 
                 Directory.CreateDirectory(outputDir);
+                var root = Path.GetFullPath(outputDir);
                 foreach (var (fileName, data) in files)
                 {
-                    var outputPath = Path.Combine(outputDir, fileName);
+                    // ExtractAll already returns bare leaf names; this guard keeps the CLI
+                    // safe even if that contract ever loosens.
+                    var outputPath = Path.GetFullPath(Path.Combine(root, fileName));
+                    if (!string.Equals(Path.GetDirectoryName(outputPath), root.TrimEnd(Path.DirectorySeparatorChar), StringComparison.Ordinal))
+                        throw new InvalidOperationException($"Refusing to write outside {root}: '{fileName}'.");
                     File.WriteAllBytes(outputPath, data);
                     Console.WriteLine($"Extracted: {outputPath} ({data.Length:N0} bytes)");
                 }

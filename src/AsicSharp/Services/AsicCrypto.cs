@@ -24,6 +24,19 @@ internal static class AsicCrypto
         return algorithm.ComputeHash(data);
     }
 
+    /// <summary>Async, cancellable counterpart of <see cref="ComputeHash(Stream, HashAlgorithmName)"/>.</summary>
+    public static async Task<byte[]> ComputeHashAsync(
+        Stream data, HashAlgorithmName algorithmName, CancellationToken cancellationToken)
+    {
+        using var algorithm = CreateHashAlgorithm(algorithmName);
+        var buffer = new byte[81920];
+        int read;
+        while ((read = await data.ReadAsync(buffer.AsMemory(), cancellationToken).ConfigureAwait(false)) > 0)
+            algorithm.TransformBlock(buffer, 0, read, null, 0);
+        algorithm.TransformFinalBlock(buffer, 0, 0);
+        return algorithm.Hash!;
+    }
+
     public static HashAlgorithm CreateHashAlgorithm(HashAlgorithmName name)
     {
         if (name == HashAlgorithmName.SHA256) return SHA256.Create();

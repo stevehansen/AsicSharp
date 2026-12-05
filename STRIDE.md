@@ -1,6 +1,6 @@
 # AsicSharp - STRIDE Threat Model
 
-**Version:** 1.8
+**Version:** 1.9
 **Created:** 2026-02-28
 **Next Review:** 2029-02-28
 
@@ -108,7 +108,7 @@ AsicSharp is a .NET library and CLI tool for creating and verifying ASiC-S (Simp
 
 | ID | Threat | Attack Path | Likelihood | Impact | Score | Control | Mitigation |
 |----|--------|-------------|------------|--------|-------|---------|------------|
-| T-1 | ZIP path traversal on extract | Malicious ASiC-S container contains ZIP entry with `../` in filename; CLI `extract` writes to arbitrary path | 1 (Very Low) | 4 (Critical) | 4 | V5 File Handling | **Mitigated.** `Extract()` and `Verify()` apply `Path.GetFileName()` to strip directory components from ZIP entry names. Fixed in [#1](https://github.com/stevehansen/AsicSharp/issues/1). |
+| T-1 | ZIP path traversal on extract | Malicious ASiC-S container contains ZIP entry with `../` in filename; CLI `extract` writes to arbitrary path | 1 (Very Low) | 4 (Critical) | 4 | V5 File Handling | **Mitigated.** Extraction keeps only the last path segment of an entry name, splitting on both `/` and `\` on every OS, and refuses `.`, `..` and empty names; `ExtractAll` refuses two entries that flatten to one name, and the CLI checks every output path stays under the target folder. Fixed in [#1](https://github.com/stevehansen/AsicSharp/issues/1), hardened in [#49](https://github.com/stevehansen/AsicSharp/issues/49). |
 | T-2 | Data tampering in container | Attacker modifies data inside an ASiC-S container | 2 (Low) | 3 (High) | 6 | V11 Cryptography | Verification detects hash mismatch. Timestamp token binds to original data hash. |
 | T-3 | Timestamp replay | Attacker replays a previously captured timestamp token | 1 (Very Low) | 2 (Medium) | 2 | V11 Cryptography | **Mitigated.** `TsaClient` generates a random 8-byte nonce when `UseNonce` is true (default). `ProcessResponse` validates the nonce in the TSA response. Tokens are also bound to a specific data hash. |
 | T-4 | TSA response interception (HTTP) | TSA URLs use HTTP; MITM could intercept and modify responses | 1 (Very Low) | 3 (High) | 3 | V12 Secure Communication / V11 Cryptography | RFC 3161 TSA responses are cryptographically signed — a modified response fails `ProcessResponse` validation regardless of transport. HTTP is standard for TSAs (security is in the signature, not the transport). |
@@ -123,7 +123,7 @@ AsicSharp is a .NET library and CLI tool for creating and verifying ASiC-S (Simp
 - SHA-256 hash binding between data and timestamp token
 - Cryptographic signature verification on timestamp tokens
 - `ValidateFileName()` prevents path separators in filenames during creation
-- `Path.GetFileName()` sanitizes ZIP entry names during extraction and verification
+- ZIP entry names reduced to their last segment (both separators; `.`/`..` refused) during extraction and verification
 - Random nonce included in timestamp requests (replay protection)
 - `Rfc3161TimestampRequest.ProcessResponse` validates response integrity and nonce
 - ASiC-E digest verification: each *manifest-referenced* file's hash verified against ASiCManifest, manifest hash verified against timestamp
@@ -180,14 +180,14 @@ AsicSharp is a .NET library and CLI tool for creating and verifying ASiC-S (Simp
 
 | ID | Threat | Attack Path | Likelihood | Impact | Score | Control | Mitigation |
 |----|--------|-------------|------------|--------|-------|---------|------------|
-| E-1 | Arbitrary file write via extract | Malicious ZIP entry name with path traversal sequences causes file overwrite outside output directory | 1 (Very Low) | 4 (Critical) | 4 | V5 File Handling | **Mitigated.** Same fix as T-1 — `Extract()` and `Verify()` sanitize entry names via `Path.GetFileName()`. Fixed in [#1](https://github.com/stevehansen/AsicSharp/issues/1). |
+| E-1 | Arbitrary file write via extract | Malicious ZIP entry name with path traversal sequences causes file overwrite outside output directory | 1 (Very Low) | 4 (Critical) | 4 | V5 File Handling | **Mitigated.** Same fix as T-1, plus the CLI's output-path containment check and the flattened-name collision check. Fixed in [#1](https://github.com/stevehansen/AsicSharp/issues/1), hardened in [#49](https://github.com/stevehansen/AsicSharp/issues/49). |
 | E-2 | Signing certificate misuse | Compromised signing certificate used to create fraudulent signed containers | 1 (Very Low) | 3 (High) | 3 | V11 Cryptography (key management — caller) | Certificate management is the caller's responsibility. Library does not store or manage certificates. |
 
 **Countermeasures in place:**
 - Library runs with caller's privileges (no elevation)
 - No network listeners or server components
 - File system access limited to caller-specified paths
-- ZIP entry names sanitized with `Path.GetFileName()` on extraction
+- ZIP entry names reduced to a safe leaf name on extraction; CLI `extract` checks containment
 
 ---
 
@@ -199,7 +199,7 @@ None — all previously high-priority threats have been mitigated.
 
 | ID | Threat | Original Score | Current Score | Status |
 |----|--------|---------------|---------------|--------|
-| **T-1** | ZIP path traversal on extract | 8 | 4 | Mitigated — `Path.GetFileName()` sanitization ([#1](https://github.com/stevehansen/AsicSharp/issues/1)) |
+| **T-1** | ZIP path traversal on extract | 8 | 4 | Mitigated — leaf-name sanitization ([#1](https://github.com/stevehansen/AsicSharp/issues/1), [#49](https://github.com/stevehansen/AsicSharp/issues/49)) |
 | **E-1** | Arbitrary file write via extract | 8 | 4 | Mitigated — same fix as T-1 |
 
 ### Residual Risks
@@ -219,7 +219,7 @@ None — all previously high-priority threats have been mitigated.
 | Category | Implementation |
 |----------|---------------|
 | **Cryptography** | SHA-256/384/512 via .NET APIs; RFC 3161 timestamp tokens with nonce replay protection; CMS/CAdES detached signatures; archive timestamp chain verification for renewal; strict digest algorithm identifier mapping (unrecognized OIDs/URIs rejected) |
-| **Input Validation** | `ValidateFileName()` on creation (rejects path separators, `mimetype`, exact `META-INF`); `ValidateEntrySize()` on data entries during verify/extract; `Path.GetFileName()` on extraction; null/empty checks on all public APIs; file existence checks |
+| **Input Validation** | `ValidateFileName()` on creation (rejects path separators, `.`/`..`, `mimetype`, exact `META-INF`); `ValidateEntrySize()` on data entries during verify/extract; leaf-name sanitization on extraction; non-ZIP input reported as `InvalidAsicContainerException`; null/empty checks on all public APIs; file existence checks |
 | **XML Processing** | `XDocument.Parse()` for ASiCManifest (safe defaults: no DTD, no external entities); digest verification per `DataObjectReference` |
 | **Certificate Validation** | `Rfc3161TimestampToken.VerifySignatureForHash`; `SignedCms.CheckSignature` with chain validation |
 | **Error Handling** | Custom exception hierarchy (`AsicTimestampException` → specific subtypes); structured logging; `GetContainerType` fails closed on malformed input |
@@ -242,6 +242,7 @@ None — all previously high-priority threats have been mitigated.
 | 1.6 | 2026-08-27 | ASiC-E completeness pass | T-9 partially mitigated: added the informational `Manifest completeness` verification step and `AsicVerifyResult.UnreferencedFileNames`, and restricted both `Extract` and `ExtractAll` to manifest-referenced files for ASiC-E, closing the verify-then-extract exposure — `Extract` picked the first entry in attacker-chosen ZIP order. Impact lowered High → Medium (score 6 → 4); residual-risk row rewritten to record that `IsValid` still ignores completeness by design |
 | 1.7 | 2026-08-27 | Stream overloads | Corrected D-3, whose mitigation credited a `CreateAsync(Stream, ...)` overload that copies to `byte[]` internally. Added the genuinely streaming `CreateToStreamAsync` / `Verify(Stream)` / `ExtractToStreamAsync` paths and recorded the remaining residual (ASiC-S `DataBytes`, ASiC-E create and renewal). All three refuse a non-seekable stream, so an unknown-length input is never buffered without bound |
 | 1.8 | 2026-12-05 | External review (Antigravity) follow-up | Added T-10 (duplicate ZIP entry shadowing — mitigated) and R-3 (signature timestamp covered the data, not the signature — mitigated, CAdES-BES residual). Re-checked T-4: a forged TSA signature is rejected by `ProcessResponse` itself, now pinned by an offline test against an in-memory signing TSA. |
+| 1.9 | 2026-12-05 | Container edge cases | Hardened T-1/E-1 ([#49](https://github.com/stevehansen/AsicSharp/issues/49)): `.`/`..` and backslash paths refused or reduced on every OS, flattened-name collisions refused by `ExtractAll`, CLI output-path containment check. Directory entries no longer count as data files ([#54](https://github.com/stevehansen/AsicSharp/issues/54)). |
 
 ---
 
