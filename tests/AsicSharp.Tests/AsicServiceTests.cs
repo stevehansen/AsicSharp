@@ -160,8 +160,141 @@ public class AsicServiceTests
     public void Extract_WithInvalidZip_ShouldThrow()
     {
         var act = () => _service.Extract(new byte[] { 1, 2, 3 });
-        act.Should().Throw<Exception>();
+        act.Should().Throw<InvalidAsicContainerException>();
     }
+
+    #region Container edge cases (#49 #50 #51 #54)
+
+    private static readonly byte[] NotAZip = [1, 2, 3];
+
+    [Fact]
+    public async Task ReadApis_WithNonZipInput_ShouldThrowInvalidAsicContainerException()
+    {
+        _service.Invoking(s => s.ExtractAll(NotAZip)).Should().Throw<InvalidAsicContainerException>();
+        await _service.Awaiting(s => s.RenewAsync(NotAZip)).Should().ThrowAsync<InvalidAsicContainerException>();
+        await _service.Awaiting(s => s.ExtractToStreamAsync(new MemoryStream(NotAZip), new MemoryStream()))
+            .Should().ThrowAsync<InvalidAsicContainerException>();
+        _service.Verify(NotAZip).IsValid.Should().BeFalse();
+    }
+
+    [Fact]
+    public async Task StreamOverloads_WithNullStream_ShouldThrowArgumentNull()
+    {
+        await _service.Awaiting(s => s.CreateAsync((Stream)null!, "a.txt")).Should().ThrowAsync<ArgumentNullException>();
+        await _service.Awaiting(s => s.RenewAsync((Stream)null!)).Should().ThrowAsync<ArgumentNullException>();
+    }
+
+    [Theory]
+    [InlineData(".")]
+    [InlineData("..")]
+    public async Task CreateAsync_WithDotFileName_ShouldThrow(string fileName)
+    {
+        SetupMockTsa();
+        await _service.Awaiting(s => s.CreateAsync(new byte[] { 1 }, fileName)).Should().ThrowAsync<ArgumentException>();
+    }
+
+    [Fact]
+    public async Task Extract_EntryNamedDotDot_ShouldThrowInvalidContainer()
+    {
+        SetupMockTsa();
+        var created = await _service.CreateAsync(Encoding.UTF8.GetBytes("x"), "doc.txt");
+        var hostile = ReplaceEntryName(created.ContainerBytes, "doc.txt", "sub/..");
+
+        _service.Invoking(s => s.Extract(hostile)).Should().Throw<InvalidAsicContainerException>();
+    }
+
+    [Fact]
+    public async Task Extract_BackslashPath_ShouldReturnOnlyTheLeafName()
+    {
+        SetupMockTsa();
+        var created = await _service.CreateAsync(Encoding.UTF8.GetBytes("x"), "doc.txt");
+        var hostile = ReplaceEntryName(created.ContainerBytes, "doc.txt", "..\\..\\evil.txt");
+
+        _service.Extract(hostile).FileName.Should().Be("evil.txt");
+    }
+
+    [Fact]
+    public async Task ExtractAll_EntriesFlatteningToOneName_ShouldThrowInvalidContainer()
+    {
+        SetupMockTsa();
+        var created = await _service.CreateAsync(Encoding.UTF8.GetBytes("x"), "doc.txt");
+        var colliding = AddZipEntry(
+            ReplaceEntryName(created.ContainerBytes, "doc.txt", "a/report.pdf"), "b/report.pdf", "other");
+
+        _service.Invoking(s => s.ExtractAll(colliding)).Should().Throw<InvalidAsicContainerException>()
+            .WithMessage("*report.pdf*");
+    }
+
+    [Fact]
+    public async Task DirectoryEntries_ShouldNotBeTreatedAsDataFiles()
+    {
+        SetupMockTsa();
+        var simple = await _service.CreateAsync(Encoding.UTF8.GetBytes("payload"), "doc.txt");
+        var extended = await _service.CreateExtendedAsync([("a.txt", Encoding.UTF8.GetBytes("a"))]);
+
+        var simpleWithDir = InsertDataEntryFirst(simple.ContainerBytes, "docs/", "");
+        _service.Extract(simpleWithDir).FileName.Should().Be("doc.txt");
+        _service.Verify(simpleWithDir).FileName.Should().Be("doc.txt");
+
+        var extendedWithDir = AddZipEntry(extended.ContainerBytes, "docs/", "");
+        _service.ExtractAll(extendedWithDir).Select(f => f.FileName).Should().Equal("a.txt");
+        _service.Verify(extendedWithDir).UnreferencedFileNames.Should().BeEmpty();
+    }
+
+    [Theory]
+    [InlineData(0)]
+    [InlineData(5)]
+    public async Task CreateToStreamAsync_SeekableOutput_ShouldWriteMimetypeWithoutDataDescriptor(int prefix)
+    {
+        SetupMockTsa();
+        using var output = new MemoryStream();
+        output.Write(new byte[prefix]);
+
+        var result = await _service.CreateToStreamAsync(new MemoryStream(Encoding.UTF8.GetBytes("streamed")), "doc.txt", output);
+
+        var bytes = output.ToArray();
+        result.BytesWritten.Should().Be(bytes.Length - prefix);
+        BitConverter.ToUInt32(bytes, prefix).Should().Be(0x04034b50u, "a local file header starts the container");
+        var flags = BitConverter.ToUInt16(bytes, prefix + 6);
+        (flags & 0x0008).Should().Be(0, "mimetype must not use a data descriptor");
+        Encoding.ASCII.GetString(bytes, prefix + 30, 8).Should().Be("mimetype");
+        _service.Verify(bytes[prefix..]).Steps.Should().Contain(s => s.Name == "MIME type" && s.Passed);
+    }
+
+    [Fact]
+    public async Task CreateToStreamAsync_CancelledToken_ShouldThrowBeforeCallingTheTsa()
+    {
+        SetupMockTsa();
+        using var cts = new CancellationTokenSource();
+        await cts.CancelAsync();
+
+        await _service.Awaiting(s => s.CreateToStreamAsync(
+                new MemoryStream(Encoding.UTF8.GetBytes("x")), "doc.txt", new MemoryStream(), cts.Token))
+            .Should().ThrowAsync<OperationCanceledException>();
+        await _mockTsa.DidNotReceive().RequestTimestampAsync(
+            Arg.Any<byte[]>(), Arg.Any<HashAlgorithmName>(), Arg.Any<CancellationToken>());
+    }
+
+    /// <summary>Rebuilds a container with one entry renamed, content and order preserved.</summary>
+    private static byte[] ReplaceEntryName(byte[] containerBytes, string oldName, string newName)
+    {
+        using var source = new ZipArchive(new MemoryStream(containerBytes), ZipArchiveMode.Read);
+        using var ms = new MemoryStream();
+        using (var target = new ZipArchive(ms, ZipArchiveMode.Create, leaveOpen: true))
+        {
+            foreach (var entry in source.Entries)
+            {
+                var copy = target.CreateEntry(entry.FullName == oldName ? newName : entry.FullName);
+                using var from = entry.Open();
+                using var to = copy.Open();
+                from.CopyTo(to);
+            }
+        }
+
+        return ms.ToArray();
+    }
+
+    #endregion
 
     [Fact]
     public void Extract_WithPathTraversal_ShouldReturnSanitizedFileName()
