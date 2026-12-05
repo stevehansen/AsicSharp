@@ -2,6 +2,8 @@ using System.Formats.Asn1;
 using System.Security.Cryptography;
 using System.Security.Cryptography.Pkcs;
 using System.Security.Cryptography.X509Certificates;
+using AsicSharp.Configuration;
+using AsicSharp.Services;
 
 namespace AsicSharp.Tests;
 
@@ -35,23 +37,8 @@ internal sealed class TestTimestampAuthority : IDisposable
         if (!Rfc3161TimestampRequest.TryDecode(requestBytes, out var request, out _))
             throw new InvalidOperationException("Not a timestamp request.");
 
-        var tokenInfo = new Rfc3161TimestampTokenInfo(
-            new Oid("1.2.3.4"),
-            request.HashAlgorithmId,
-            request.GetMessageHash(),
-            new byte[] { 0x01 },
-            DateTimeOffset.UtcNow,
-            nonce: request.GetNonce());
-
-        var signedCms = new SignedCms(new ContentInfo(new Oid(TstInfoContentType), tokenInfo.Encode()));
-        var signer = new CmsSigner(SubjectIdentifierType.IssuerAndSerialNumber, Certificate)
-        {
-            IncludeOption = request.RequestSignerCertificate ? X509IncludeOption.EndCertOnly : X509IncludeOption.None
-        };
-        signer.SignedAttributes.Add(new AsnEncodedData(SigningCertificateV2, EncodeSigningCertificateV2()));
-        signedCms.ComputeSignature(signer);
-
-        var token = signedCms.Encode();
+        var token = IssueToken(
+            request.GetMessageHash(), request.HashAlgorithmId, request.GetNonce(), request.RequestSignerCertificate);
         if (corruptSignature)
         {
             // With no unsigned attributes the SignerInfo's signature value ends the encoding.
@@ -67,6 +54,53 @@ internal sealed class TestTimestampAuthority : IDisposable
         }
 
         return writer.Encode();
+    }
+
+    /// <summary>
+    /// Issues a signed timestamp token (a CMS ContentInfo) over <paramref name="messageHash"/>.
+    /// Any <paramref name="hashAlgorithm"/> OID is accepted, so tests can produce tokens a
+    /// verifier must refuse.
+    /// </summary>
+    public byte[] IssueToken(
+        ReadOnlyMemory<byte> messageHash, Oid hashAlgorithm,
+        ReadOnlyMemory<byte>? nonce = null, bool includeCertificate = true)
+    {
+        var tokenInfo = new Rfc3161TimestampTokenInfo(
+            new Oid("1.2.3.4"),
+            hashAlgorithm,
+            messageHash,
+            new byte[] { 0x01 },
+            DateTimeOffset.UtcNow,
+            nonce: nonce);
+
+        var signedCms = new SignedCms(new ContentInfo(new Oid(TstInfoContentType), tokenInfo.Encode()));
+        var signer = new CmsSigner(SubjectIdentifierType.IssuerAndSerialNumber, Certificate)
+        {
+            IncludeOption = includeCertificate ? X509IncludeOption.EndCertOnly : X509IncludeOption.None
+        };
+        signer.SignedAttributes.Add(new AsnEncodedData(SigningCertificateV2, EncodeSigningCertificateV2()));
+        signedCms.ComputeSignature(signer);
+        return signedCms.Encode();
+    }
+
+    /// <summary>A real <see cref="TsaClient"/> whose HTTP calls this TSA answers.</summary>
+    public ITsaClient CreateClient(AsicTimestampOptions? options = null)
+    {
+        var handler = new RespondingHandler(this);
+        return new TsaClient(new HttpClient(handler), options ?? new AsicTimestampOptions());
+    }
+
+    private sealed class RespondingHandler(TestTimestampAuthority tsa) : HttpMessageHandler
+    {
+        protected override async Task<HttpResponseMessage> SendAsync(
+            HttpRequestMessage request, CancellationToken cancellationToken)
+        {
+            var requestBytes = await request.Content!.ReadAsByteArrayAsync(cancellationToken);
+            return new HttpResponseMessage(System.Net.HttpStatusCode.OK)
+            {
+                Content = new ByteArrayContent(tsa.Respond(requestBytes))
+            };
+        }
     }
 
     /// <summary>SigningCertificateV2 with one ESSCertIDv2 using the default SHA-256.</summary>

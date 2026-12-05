@@ -581,7 +581,16 @@ public sealed class AsicService : IAsicService
                 return FailResult("No data file found in container", steps);
             }
 
-            ValidateEntrySize(dataEntry);
+            try
+            {
+                ValidateEntrySize(dataEntry);
+            }
+            catch (InvalidAsicContainerException ex)
+            {
+                steps.Add(new VerificationStep { Name = "Data file", Passed = false, Detail = ex.Message });
+                return FailResult(ex.Message, steps);
+            }
+
             var dataBytes = ReadEntryBytes(dataEntry);
             steps.Add(new VerificationStep
             {
@@ -710,9 +719,10 @@ public sealed class AsicService : IAsicService
                 signingCert = sigResult.Certificate;
             }
 
-            // Compute data hash for the result
-            var hash = ComputeHash(dataBytes, _options.HashAlgorithm);
-            var hashHex = ToHexString(hash);
+            // Report the data hash under the algorithm the original token used, so the
+            // digest and its label agree whatever the options say.
+            var resultAlgorithm = ResultHashAlgorithm(hashAlgorithm);
+            var hashHex = ToHexString(ComputeHash(dataBytes, resultAlgorithm));
 
             bool allPassed = steps.All(s => s.Passed);
 
@@ -725,7 +735,7 @@ public sealed class AsicService : IAsicService
                 FileNames = [Path.GetFileName(dataEntry.FullName)],
                 TsaCertificate = tsaCert,
                 SigningCertificate = signingCert,
-                HashAlgorithm = hashAlgorithm ?? _options.HashAlgorithm.Name,
+                HashAlgorithm = resultAlgorithm.Name,
                 DataHash = hashHex,
                 Steps = steps,
                 TimestampChain = chainEntries,
@@ -1180,34 +1190,49 @@ public sealed class AsicService : IAsicService
 
     private static TimestampVerification VerifyTimestampToken(byte[] data, byte[] tokenBytes)
     {
-        if (!Rfc3161TimestampToken.TryDecode(tokenBytes, out var token, out _))
+        if (!Rfc3161TimestampToken.TryDecode(tokenBytes, out var token, out var bytesConsumed))
         {
             return new TimestampVerification(false, false, false, null, null, null, "Failed to decode timestamp token");
         }
 
-        // Determine the hash algorithm from the token
-        var hashAlgOid = token.TokenInfo.HashAlgorithmId;
-        var hashAlgName = OidToHashAlgorithmName(hashAlgOid);
+        // A token is the whole entry: bytes after it are outside the signed structure and
+        // would otherwise ride along unnoticed.
+        if (bytesConsumed != tokenBytes.Length)
+        {
+            return new TimestampVerification(false, false, false, null, null, null,
+                $"Timestamp token is followed by {tokenBytes.Length - bytesConsumed} unexpected trailing byte(s)");
+        }
 
-        // Hash the data with the same algorithm
-        var hash = ComputeHash(data, hashAlgName);
-
-        // Verify the timestamp signature
-        X509Certificate2? tsaCert = null;
-        bool signatureValid;
+        HashAlgorithmName hashAlgName;
         try
         {
-            signatureValid = token.VerifySignatureForHash(hash, hashAlgName, out tsaCert);
+            hashAlgName = OidToHashAlgorithmName(token.TokenInfo.HashAlgorithmId);
         }
-        catch (Exception ex)
+        catch (ArgumentException ex)
         {
-            return new TimestampVerification(true, false, false, token.TokenInfo.Timestamp, null,
-                hashAlgName.Name, $"Signature verification failed: {ex.Message}");
+            return new TimestampVerification(false, false, false, null, null, null, ex.Message);
         }
 
-        // Check if hash matches
+        // The signature is checked over the token's own imprint, separately from comparing
+        // that imprint with the data — so modified data fails the hash step only, and the
+        // TSA certificate is still reported.
         var tokenHash = token.TokenInfo.GetMessageHash().ToArray();
-        var hashMatches = hash.SequenceEqual(tokenHash);
+        X509Certificate2? tsaCert = null;
+        bool signatureValid;
+        string? signatureError = null;
+        try
+        {
+            signatureValid = token.VerifySignatureForHash(tokenHash, hashAlgName, out tsaCert);
+            if (!signatureValid)
+                signatureError = "TSA signature is invalid";
+        }
+        catch (CryptographicException ex)
+        {
+            signatureValid = false;
+            signatureError = $"Signature verification failed: {ex.Message}";
+        }
+
+        var hashMatches = ComputeHash(data, hashAlgName).SequenceEqual(tokenHash);
 
         return new TimestampVerification(
             Decoded: true,
@@ -1216,7 +1241,7 @@ public sealed class AsicService : IAsicService
             Timestamp: token.TokenInfo.Timestamp,
             TsaCertificate: tsaCert,
             HashAlgorithm: hashAlgName.Name,
-            Error: signatureValid && hashMatches ? null : "Verification failed");
+            Error: signatureError);
     }
 
     private sealed record CmsVerification(bool Valid, X509Certificate2? Certificate, string? Error);
@@ -1358,7 +1383,7 @@ public sealed class AsicService : IAsicService
                     var hash = ComputeHash(f.Data, hashAlgorithm);
                     hashes[f.FileName] = ToHexString(hash);
                     return new XElement(AsicNs + "DataObjectReference",
-                        new XAttribute("URI", f.FileName),
+                        new XAttribute("URI", Uri.EscapeDataString(f.FileName)),
                         new XAttribute("MimeType", GetMimeType(f.FileName)),
                         new XElement(DsNs + "DigestMethod",
                             new XAttribute("Algorithm", xmlUri)),
@@ -1424,6 +1449,7 @@ public sealed class AsicService : IAsicService
                 continue;
             }
 
+            uri = ManifestUriToEntryName(zip, uri);
             fileNames.Add(uri);
 
             var entry = zip.GetEntry(uri);
@@ -1453,14 +1479,21 @@ public sealed class AsicService : IAsicService
             }
 
             var algUri = digestMethodEl.Attribute("Algorithm")?.Value;
-            var expectedDigest = digestValueEl.Value;
-            var hashAlg = XmlUriToHashAlgorithmName(algUri);
+            HashAlgorithmName hashAlg;
+            try
+            {
+                hashAlg = XmlUriToHashAlgorithmName(algUri);
+                ValidateEntrySize(entry);
+            }
+            catch (Exception ex) when (ex is ArgumentException or InvalidAsicContainerException)
+            {
+                steps.Add(new VerificationStep { Name = $"Data file: {uri}", Passed = false, Detail = ex.Message });
+                continue;
+            }
 
-            ValidateEntrySize(entry);
             var actualHash = ComputeEntryHash(entry, hashAlg);
-            var actualDigest = Convert.ToBase64String(actualHash);
-
-            var digestMatch = actualDigest == expectedDigest;
+            var digestMatch = TryDecodeDigest(digestValueEl.Value, out var expectedHash)
+                && actualHash.SequenceEqual(expectedHash);
             steps.Add(new VerificationStep
             {
                 Name = $"Data file: {uri}",
@@ -1609,8 +1642,8 @@ public sealed class AsicService : IAsicService
             signingCert = sigResult.Certificate;
         }
 
-        var manifestHash = ComputeHash(manifestBytes, _options.HashAlgorithm);
-        var manifestHashHex = ToHexString(manifestHash);
+        var resultAlgorithm = ResultHashAlgorithm(hashAlgorithm);
+        var manifestHashHex = ToHexString(ComputeHash(manifestBytes, resultAlgorithm));
 
         bool allPassed = steps.All(s => s.Passed);
 
@@ -1623,7 +1656,7 @@ public sealed class AsicService : IAsicService
             UnreferencedFileNames = unreferencedFileNames,
             TsaCertificate = tsaCert,
             SigningCertificate = signingCert,
-            HashAlgorithm = hashAlgorithm ?? _options.HashAlgorithm.Name,
+            HashAlgorithm = resultAlgorithm.Name,
             DataHash = manifestHashHex,
             Steps = steps,
             TimestampChain = chainEntries,
@@ -1685,9 +1718,18 @@ public sealed class AsicService : IAsicService
             manifestDoc.Root!
                 .Elements(AsicNs + "DataObjectReference")
                 .Select(r => r.Attribute("URI")?.Value)
-                .Where(uri => uri != null)!,
+                .Where(uri => uri != null)
+                .Select(uri => ManifestUriToEntryName(zip, uri!)),
             StringComparer.Ordinal);
     }
+
+    /// <summary>
+    /// Maps a DataObjectReference URI to the ZIP entry name it denotes. The URI is a
+    /// relative URI, so other writers percent-encode it (<c>my%20file.pdf</c>); a literal
+    /// match wins first so an entry genuinely named with a '%' still resolves.
+    /// </summary>
+    private static string ManifestUriToEntryName(ZipArchive zip, string uri)
+        => zip.GetEntry(uri) != null ? uri : Uri.UnescapeDataString(uri);
 
     /// <summary>
     /// Describes why the archive cannot be read unambiguously, or returns <c>null</c>.
@@ -1826,6 +1868,31 @@ public sealed class AsicService : IAsicService
             ".xlsx" => "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
             _ => "application/octet-stream"
         };
+    }
+
+    /// <summary>
+    /// The algorithm a verify result reports its hash under: the original token's when it
+    /// decoded, otherwise the configured one.
+    /// </summary>
+    private HashAlgorithmName ResultHashAlgorithm(string? tokenHashAlgorithm)
+        => tokenHashAlgorithm != null ? new HashAlgorithmName(tokenHashAlgorithm) : _options.HashAlgorithm;
+
+    /// <summary>
+    /// Decodes a manifest DigestValue. It is xs:base64Binary, which may carry whitespace and
+    /// line breaks, so the bytes are compared rather than the text.
+    /// </summary>
+    private static bool TryDecodeDigest(string digestValue, out byte[] digest)
+    {
+        try
+        {
+            digest = Convert.FromBase64String(digestValue);
+            return true;
+        }
+        catch (FormatException)
+        {
+            digest = [];
+            return false;
+        }
     }
 
     private static AsicVerifyResult FailResult(string error, List<VerificationStep> steps)
