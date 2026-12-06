@@ -891,13 +891,10 @@ public sealed class AsicService : IAsicService
             if (tsEntries.Count == 0)
                 throw new InvalidAsicContainerException("No timestamp token found in container — cannot renew.");
 
-            // An entry outside the timestamp / timestamp-NNN convention sorts last, so the new
-            // token would cover it while being named — and verified — as if it followed the
-            // highest recognized link. Refuse rather than build a chain that cannot verify. A lone
-            // token is unambiguous whatever its name (ASiC-E allows "*timestamp*.tst").
-            var foreign = tsEntries.Count == 1
-                ? null
-                : tsEntries.FirstOrDefault(e => GetTimestampSequence(e.FullName) == null);
+            // An entry with no chain position sorts last, so the new token would cover it while
+            // being named — and verified — as if it followed the highest recognized link.
+            // Refuse rather than build a chain that cannot verify.
+            var foreign = tsEntries.FirstOrDefault(e => GetChainSequence(e, tsEntries) == null);
             if (foreign != null)
                 throw new InvalidAsicContainerException(
                     $"Cannot renew: '{foreign.FullName}' is not part of a recognizable timestamp chain.");
@@ -1869,15 +1866,33 @@ public sealed class AsicService : IAsicService
     /// </summary>
     /// <remarks>
     /// Ordering by entry name would invert the chain — '-' (0x2D) sorts before '.' (0x2E), so
-    /// "timestamp-002.tst" would precede "timestamp.tst". Entries carrying no recognizable
-    /// sequence number sort last, by name, keeping the order total and deterministic.
+    /// "timestamp-002.tst" would precede "timestamp.tst". Entries with no chain position sort
+    /// last, by name, keeping the order total and deterministic.
     /// </remarks>
     private static List<ZipArchiveEntry> GetTimestampEntriesInChainOrder(ZipArchive zip)
     {
-        return GetTimestampEntries(zip)
-            .OrderBy(e => GetTimestampSequence(e.FullName) ?? int.MaxValue)
+        var entries = GetTimestampEntries(zip);
+        return entries
+            .OrderBy(e => GetChainSequence(e, entries) ?? int.MaxValue)
             .ThenBy(e => e.FullName, StringComparer.OrdinalIgnoreCase)
             .ToList();
+    }
+
+    /// <summary>
+    /// An entry's position in the chain: its <see cref="GetTimestampSequence"/>, except that
+    /// when no "timestamp.tst" exists, a single entry of any other name stands in as the
+    /// original (1). ASiC-E allows "*timestamp*.tst", so a third-party container's only token
+    /// may be named e.g. "timestamp001.tst"; renewal then chains from it as timestamp-002.
+    /// </summary>
+    private static int? GetChainSequence(ZipArchiveEntry entry, IReadOnlyList<ZipArchiveEntry> entries)
+    {
+        var sequence = GetTimestampSequence(entry.FullName);
+        if (sequence != null)
+            return sequence;
+
+        var unrecognized = entries.Where(e => GetTimestampSequence(e.FullName) == null).Take(2).ToList();
+        var hasOriginal = entries.Any(e => GetTimestampSequence(e.FullName) == 1);
+        return !hasOriginal && unrecognized.Count == 1 && unrecognized[0] == entry ? 1 : null;
     }
 
     private static readonly string OriginalTimestampName =

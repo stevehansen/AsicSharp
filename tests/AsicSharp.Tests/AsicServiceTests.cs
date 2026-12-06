@@ -579,9 +579,12 @@ public class AsicServiceTests
         }
 
         var renewed = await _service.RenewAsync(ms.ToArray());
+        var renewedTwice = await _service.RenewAsync(renewed.ContainerBytes);
 
-        using var result = new ZipArchive(new MemoryStream(renewed.ContainerBytes), ZipArchiveMode.Read);
-        result.GetEntry("META-INF/timestamp-002.tst").Should().NotBeNull();
+        // The lone token must stay first in chain order, or the archive timestamp that covers
+        // it would be checked against the manifest and the renewed container could never verify.
+        _service.Verify(renewedTwice.ContainerBytes).TimestampChain!.Select(e => e.EntryName)
+            .Should().Equal("META-INF/timestamp001.tst", "META-INF/timestamp-002.tst", "META-INF/timestamp-003.tst");
     }
 
     [Fact]
