@@ -12,6 +12,7 @@ Adding an archive timestamp over the newest token so a proof survives algorithm 
 ## Core invariants (get these right)
 
 - **Chain order comes from the parsed sequence number, never the entry name.** Use `GetTimestampEntriesInChainOrder`. A name sort inverts the chain — `-` (0x2D) sorts before `.` (0x2E), so `timestamp-002.tst` would precede `timestamp.tst`. That was a real defect (fixed 2026-07-31): renewed containers all failed verification and the 2nd+ renewal forked off the original. Three unit tests plus one integration test now pin it; never reintroduce a name-based sort.
+- **Only direct `META-INF/*.tst` children are chain entries; `timestamp-001` is unrecognized.** `RenewAsync` refuses when an unrecognized `.tst` sits beside other tokens (with no `timestamp.tst`, a single token of any name counts as the original — `GetChainSequence` — so it sorts first and renewal chains from it).
 - **`Timestamp` / `TsaCertificate` / `HashAlgorithm` always come from token₁.** Renewal extends a proof, never moves it forward.
 - **Each archive timestamp covers the raw bytes of exactly one preceding token**; token₁ covers the data file (ASiC-S) or the manifest (ASiC-E).
 - **Append with `ZipArchiveMode.Update`, never rebuild the ZIP** — previously timestamped bytes must stay byte-identical (asserted).

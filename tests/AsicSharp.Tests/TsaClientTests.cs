@@ -106,6 +106,77 @@ public class TsaClientTests
     }
 
     [Fact]
+    public async Task RequestTimestampAsync_FirstUrlTimesOut_ShouldFallBackToNext()
+    {
+        using var tsa = new TestTimestampAuthority();
+        var options = new AsicTimestampOptions
+        {
+            TimestampAuthorityUrls = ["http://localhost/hung", "http://localhost/good"]
+        };
+        var good = RespondWith(tsa);
+        var handler = new MockHttpMessageHandler
+        {
+            SendAsyncFunc = async (req, ct) =>
+            {
+                if (req.RequestUri!.ToString().Contains("hung"))
+                    await Task.Delay(Timeout.Infinite, ct);
+                return await good.SendAsyncFunc(req, ct);
+            }
+        };
+        var client = new TsaClient(new HttpClient(handler) { Timeout = TimeSpan.FromMilliseconds(200) }, options);
+
+        var result = await client.RequestTimestampAsync(
+            SHA256.HashData(new byte[] { 1, 2, 3 }), HashAlgorithmName.SHA256);
+
+        result.TimestampAuthorityUrl.Should().Be("http://localhost/good");
+    }
+
+    [Fact]
+    public async Task RequestTimestampAsync_AllUrlsTimeOut_ShouldThrowTimestampAuthorityException()
+    {
+        var handler = new MockHttpMessageHandler
+        {
+            SendAsyncFunc = async (_, ct) =>
+            {
+                await Task.Delay(Timeout.Infinite, ct);
+                return new HttpResponseMessage(HttpStatusCode.OK);
+            }
+        };
+        var client = new TsaClient(new HttpClient(handler) { Timeout = TimeSpan.FromMilliseconds(100) }, _options);
+
+        var act = () => client.RequestTimestampAsync(new byte[32], HashAlgorithmName.SHA256);
+
+        await act.Should().ThrowAsync<TimestampAuthorityException>().WithMessage("*did not respond*");
+    }
+
+    [Fact]
+    public async Task RequestTimestampAsync_CallerCancels_ShouldThrowOperationCanceledWithoutFallback()
+    {
+        var calls = 0;
+        var options = new AsicTimestampOptions
+        {
+            TimestampAuthorityUrls = ["http://localhost/a", "http://localhost/b"]
+        };
+        using var cts = new CancellationTokenSource();
+        var handler = new MockHttpMessageHandler
+        {
+            SendAsyncFunc = async (_, ct) =>
+            {
+                calls++;
+                await cts.CancelAsync();
+                await Task.Delay(Timeout.Infinite, ct);
+                return new HttpResponseMessage(HttpStatusCode.OK);
+            }
+        };
+        var client = new TsaClient(new HttpClient(handler), options);
+
+        var act = () => client.RequestTimestampAsync(new byte[32], HashAlgorithmName.SHA256, cts.Token);
+
+        await act.Should().ThrowAsync<OperationCanceledException>();
+        calls.Should().Be(1);
+    }
+
+    [Fact]
     public async Task RequestTimestampAsync_HttpError_ShouldThrowTimestampAuthorityException()
     {
         var handler = new MockHttpMessageHandler
