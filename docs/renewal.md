@@ -43,12 +43,12 @@ data file (ASiC-S)  ──covered by──▶ token₁  ──covered by──�
 | [`src/AsicSharp/Services/AsicService.cs`](../src/AsicSharp/Services/AsicService.cs) | `RenewAsync` (×3 overloads), `GetTimestampEntriesInChainOrder`, `GetTimestampSequence`, `GetNextTimestampEntryName`, `AddTimestampToContainer`, and the chain loop inside `Verify`/`VerifyExtended` |
 | [`src/AsicSharp/Models/AsicResults.cs`](../src/AsicSharp/Models/AsicResults.cs) | `TimestampChainEntry`, `AsicVerifyResult.TimestampChain` |
 | [`src/AsicSharp/Services/AsicConstants.cs`](../src/AsicSharp/Services/AsicConstants.cs) | `ArchiveTimestampPrefix`, `TimestampExtension`, `TimestampEntryPath` |
-| [`src/AsicSharp.Cli/Program.cs`](../src/AsicSharp.Cli/Program.cs) | `renew` — rewrites the container **in place**, and prints the chain under `verify -v` |
+| [`src/AsicSharp.Cli/Program.cs`](../src/AsicSharp.Cli/Program.cs) | `renew` — calls `RenewFileAsync`, which rewrites the container **in place**; prints the chain under `verify -v` |
 
 ## Gotchas
 
 - **The chain loop is duplicated between `Verify` and `VerifyExtended`**, differing only in the seed bytes (data file vs. manifest) and two step labels. Fix one, fix the other — ordering is now hoisted into `GetTimestampEntriesInChainOrder`, but everything else in the loop is still copied.
-- **`asicts renew` overwrites the input file.** `RenewFileAsync` reads, then `File.WriteAllBytes` to the same path. No backup, no `--output`. A failed TSA call leaves the original intact only because the write happens after the call returns.
+- **`RenewFileAsync` overwrites the input file**, as its contract says — it writes `<path>.renew.tmp` and swaps it in with `File.Replace`, so a crash mid-write never truncates the only copy. No backup, no `--output`. A failed TSA call leaves the original untouched because nothing is written until the call returns. (Until the 2026-12 review it only returned the bytes, and only the CLI wrote them back.) Pinned by `RenewFileAsync_ShouldRewriteTheFileInPlace`.
 - **`AsicCreateResult.DataHash` from a renewal is the hash of the previous *token*, not of the data.** Same property, different subject — the CLI labels it "Token hash" for exactly this reason. `FileNames` and `FileHashes` are null on a renewal result for the same reason: renewal adds a token and touches no data file.
 - **Containers grow by one entry per renewal, forever.** Small (~2–4 KB each) and tracked as D-4 in [`STRIDE.md`](../STRIDE.md), but there is no pruning and no upper bound.
 - **A renewed ASiC-S container's `Extract` still works**, because extraction ignores `META-INF` entirely — renewal never touches the data file.

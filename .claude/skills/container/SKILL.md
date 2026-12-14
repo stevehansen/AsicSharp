@@ -13,10 +13,12 @@ The container as a *structure*: ETSI ZIP layout, the two profiles, manifest cons
 
 - **`mimetype` first, `CompressionLevel.NoCompression`, UTF-8 without BOM** — ETSI requirement, enforced on write only; our own `Verify` doesn't check position or compression.
 - **ASiC-E timestamps the manifest, never a data file.** `BuildAsicManifest`'s serialization is effectively frozen — changing encoding, declaration or element order changes bytes that were already timestamped.
+- **Manifest `DigestMethod`/`DigestValue` are XML-DSig (`ds:`) elements**, per ETSI; read also accepts the legacy ASiC-namespace form older AsicSharp wrote.
+- **No duplicate ZIP entry names (case-insensitive)** — `FindAmbiguousEntry` fails verify and makes every extract throw (STRIDE T-10).
 - **`ValidateFileName` rejects path separators, `mimetype`, and exactly `META-INF`** — but only on create. `META-INF`-*prefixed* names are legal.
 - **Extraction sanitizes through `Path.GetFileName`** (Zip Slip, #1); empty result is rejected.
 - **`MaxFileSize` guards data entries only** — metadata entries are read unbounded (residual risk in `STRIDE.md`).
-- **The CAdES signature covers the data file in ASiC-S but the manifest in ASiC-E** — same entry, different subject.
+- **The CAdES signature covers the data file in ASiC-S but the manifest in ASiC-E** — same entry, different subject. Its signature timestamp is a second TSA call over the signature value, and its digest follows `HashAlgorithm`.
 - **`GetContainerType` never throws** — unreadable or unrecognized returns `None`.
 - Never re-spell entry names or MIME types as literals; they live in `AsicConstants`.
 

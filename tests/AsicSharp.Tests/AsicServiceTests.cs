@@ -1,5 +1,6 @@
 using System.IO.Compression;
 using System.Security.Cryptography;
+using System.Security.Cryptography.Pkcs;
 using System.Security.Cryptography.X509Certificates;
 using System.Text;
 using System.Xml.Linq;
@@ -627,9 +628,12 @@ public class AsicServiceTests
 
         dataRefs[0].Attribute("URI")!.Value.Should().Be("file1.pdf");
         dataRefs[0].Attribute("MimeType")!.Value.Should().Be("application/pdf");
-        dataRefs[0].Element(ns + "DigestMethod")!.Attribute("Algorithm")!.Value
+        // ETSI imports DigestMethod/DigestValue from XML-DSig, not the ASiC namespace
+        XNamespace ds = "http://www.w3.org/2000/09/xmldsig#";
+        dataRefs[0].Element(ns + "DigestMethod").Should().BeNull();
+        dataRefs[0].Element(ds + "DigestMethod")!.Attribute("Algorithm")!.Value
             .Should().Be("http://www.w3.org/2001/04/xmlenc#sha256");
-        dataRefs[0].Element(ns + "DigestValue")!.Value.Should().NotBeNullOrEmpty();
+        dataRefs[0].Element(ds + "DigestValue")!.Value.Should().NotBeNullOrEmpty();
 
         dataRefs[1].Attribute("URI")!.Value.Should().Be("file2.txt");
         dataRefs[1].Attribute("MimeType")!.Value.Should().Be("text/plain");
@@ -711,8 +715,9 @@ public class AsicServiceTests
         var expectedHash1 = Convert.ToBase64String(SHA256.HashData(file1Data));
         var expectedHash2 = Convert.ToBase64String(SHA256.HashData(file2Data));
 
-        dataRefs[0].Element(ns + "DigestValue")!.Value.Should().Be(expectedHash1);
-        dataRefs[1].Element(ns + "DigestValue")!.Value.Should().Be(expectedHash2);
+        XNamespace ds = "http://www.w3.org/2000/09/xmldsig#";
+        dataRefs[0].Element(ds + "DigestValue")!.Value.Should().Be(expectedHash1);
+        dataRefs[1].Element(ds + "DigestValue")!.Value.Should().Be(expectedHash2);
     }
 
     [Fact]
@@ -1012,7 +1017,8 @@ public class AsicServiceTests
         foreach (var dataRef in manifest.Root!.Elements(ns + "DataObjectReference"))
         {
             var uri = dataRef.Attribute("URI")!.Value;
-            var manifestDigest = Convert.FromBase64String(dataRef.Element(ns + "DigestValue")!.Value);
+            var manifestDigest = Convert.FromBase64String(
+                dataRef.Element(XNamespace.Get("http://www.w3.org/2000/09/xmldsig#") + "DigestValue")!.Value);
             result.FileHashes![uri].Should().Be(Convert.ToHexString(manifestDigest).ToLowerInvariant());
         }
     }
@@ -1751,6 +1757,173 @@ public class AsicServiceTests
         }
 
         _service.GetContainerType(ms.ToArray()).Should().Be(AsicContainerType.Extended);
+    }
+
+    [Fact]
+    public async Task GetContainerType_AsicSMimetypeWithManifest_ShouldAgreeWithVerify()
+    {
+        // Verify routes on manifest presence over the mimetype; the probe must too.
+        SetupMockTsa();
+        var created = await _service.CreateExtendedAsync([("a.txt", Encoding.UTF8.GetBytes("A"))]);
+        var relabelled = ReplaceEntry(created.ContainerBytes, "mimetype", "application/vnd.etsi.asic-s+zip");
+
+        _service.GetContainerType(relabelled).Should().Be(AsicContainerType.Extended);
+        _service.Verify(relabelled).Steps.Should().Contain(s => s.Name == "ASiCManifest");
+    }
+
+    #endregion
+
+    #region Review fixes: manifest namespace, duplicates, renewal, CAdES
+
+    [Fact]
+    public void Verify_AsicE_LegacyAsicNamespaceDigests_ShouldStillVerifyFileDigest()
+    {
+        // Containers written before the XML-DSig fix carry DigestValue in the ASiC namespace.
+        var data = Encoding.UTF8.GetBytes("legacy");
+        var manifestXml = $@"<?xml version=""1.0"" encoding=""utf-8""?>
+<ASiCManifest xmlns=""http://uri.etsi.org/02918/v1.2.1#"">
+  <SigReference URI=""META-INF/timestamp.tst"" MimeType=""application/vnd.etsi.timestamp-token"" />
+  <DataObjectReference URI=""a.txt"" MimeType=""text/plain"">
+    <DigestMethod Algorithm=""http://www.w3.org/2001/04/xmlenc#sha256"" />
+    <DigestValue>{Convert.ToBase64String(SHA256.HashData(data))}</DigestValue>
+  </DataObjectReference>
+</ASiCManifest>";
+
+        using var ms = new MemoryStream();
+        using (var zip = new ZipArchive(ms, ZipArchiveMode.Create, leaveOpen: true))
+        {
+            AddEntry(zip, "mimetype", "application/vnd.etsi.asic-e+zip");
+            AddEntry(zip, "a.txt", "legacy");
+            AddEntry(zip, "META-INF/ASiCManifest.xml", manifestXml);
+            AddEntry(zip, "META-INF/timestamp.tst", "FAKE_TOKEN");
+        }
+
+        var result = _service.Verify(ms.ToArray());
+
+        result.Steps.Should().Contain(s => s.Name == "Data file: a.txt" && s.Passed);
+    }
+
+    [Fact]
+    public async Task Verify_DuplicateDataEntryName_ShouldFailContainerStructure()
+    {
+        SetupMockTsa();
+        var created = await _service.CreateAsync(Encoding.UTF8.GetBytes("original"), "contract.pdf");
+        var shadowed = AddZipEntry(created.ContainerBytes, "contract.pdf", "tampered");
+
+        var result = _service.Verify(shadowed);
+
+        result.IsValid.Should().BeFalse();
+        FailedStepNames(result).Should().Contain("Container structure");
+        result.Error.Should().Contain("Duplicate ZIP entry name");
+    }
+
+    [Fact]
+    public async Task Verify_AsicE_CaseVariantDuplicateEntry_ShouldFailContainerStructure()
+    {
+        // Distinct in the ZIP, but the same file once extracted on Windows or macOS.
+        SetupMockTsa();
+        var created = await _service.CreateExtendedAsync([("Report.pdf", Encoding.UTF8.GetBytes("original"))]);
+        var shadowed = AddZipEntry(created.ContainerBytes, "report.pdf", "tampered");
+
+        _service.Verify(shadowed).IsValid.Should().BeFalse();
+    }
+
+    [Fact]
+    public async Task Extract_DuplicateDataEntryName_ShouldThrowInvalidContainer()
+    {
+        SetupMockTsa();
+        var created = await _service.CreateExtendedAsync([("contract.pdf", Encoding.UTF8.GetBytes("original"))]);
+        var shadowed = AddZipEntry(created.ContainerBytes, "contract.pdf", "tampered");
+
+        _service.Invoking(s => s.Extract(shadowed)).Should().Throw<InvalidAsicContainerException>();
+        _service.Invoking(s => s.ExtractAll(shadowed)).Should().Throw<InvalidAsicContainerException>();
+        await _service.Awaiting(s => s.ExtractToStreamAsync(new MemoryStream(shadowed), new MemoryStream()))
+            .Should().ThrowAsync<InvalidAsicContainerException>();
+    }
+
+    [Fact]
+    public async Task RenewFileAsync_ShouldRewriteTheFileInPlace()
+    {
+        SetupMockTsa();
+        var created = await _service.CreateAsync(Encoding.UTF8.GetBytes("archive me"), "doc.txt");
+        var tempFile = Path.GetTempFileName();
+        try
+        {
+            File.WriteAllBytes(tempFile, created.ContainerBytes);
+
+            var result = await _service.RenewFileAsync(tempFile);
+
+            File.ReadAllBytes(tempFile).Should().Equal(result.ContainerBytes);
+            using var zip = new ZipArchive(File.OpenRead(tempFile), ZipArchiveMode.Read);
+            zip.GetEntry("META-INF/timestamp-002.tst").Should().NotBeNull();
+            File.Exists(tempFile + ".renew.tmp").Should().BeFalse();
+        }
+        finally
+        {
+            File.Delete(tempFile);
+        }
+    }
+
+    [Fact]
+    public async Task CreateAsync_WithSigningCertificate_ShouldTimestampTheSignatureValueWithConfiguredAlgorithm()
+    {
+        // id-aa-signatureTimeStampToken must cover SignerInfo.signature (RFC 3161 App. A),
+        // and the CMS digest must follow the configured algorithm rather than fixed SHA-256.
+        using var certificate = SelfSignedCertificate();
+        var options = new AsicTimestampOptions
+        {
+            SigningCertificate = certificate,
+            HashAlgorithm = HashAlgorithmName.SHA512
+        };
+        var service = new AsicService(_mockTsa, options);
+        _mockTsa.RequestTimestampAsync(Arg.Any<byte[]>(), Arg.Any<HashAlgorithmName>(), Arg.Any<CancellationToken>())
+            .Returns(new TimestampResult
+            {
+                TokenBytes = [0x04, 0x01, 0x00], // DER OCTET STRING: SignedCms re-encodes attribute values
+                Timestamp = DateTimeOffset.UtcNow
+            });
+
+        var created = await service.CreateAsync(Encoding.UTF8.GetBytes("signed"), "doc.txt");
+
+        using var zip = new ZipArchive(new MemoryStream(created.ContainerBytes), ZipArchiveMode.Read);
+        var signedCms = new SignedCms(new ContentInfo(Encoding.UTF8.GetBytes("signed")), detached: true);
+        signedCms.Decode(ReadAll(zip.GetEntry("META-INF/signature.p7s")!));
+        var signerInfo = signedCms.SignerInfos[0];
+
+        signerInfo.DigestAlgorithm.Value.Should().Be("2.16.840.1.101.3.4.2.3"); // SHA-512
+        signerInfo.UnsignedAttributes.Cast<CryptographicAttributeObject>()
+            .Should().Contain(a => a.Oid.Value == "1.2.840.113549.1.9.16.2.14");
+
+        var expectedHash = SHA512.HashData(signerInfo.GetSignature());
+        await _mockTsa.Received(1).RequestTimestampAsync(
+            Arg.Is<byte[]>(h => h.SequenceEqual(expectedHash)),
+            HashAlgorithmName.SHA512,
+            Arg.Any<CancellationToken>());
+    }
+
+    /// <summary>Rebuilds a container with one entry's content replaced, order preserved.</summary>
+    private static byte[] ReplaceEntry(byte[] containerBytes, string entryName, string content)
+    {
+        using var source = new ZipArchive(new MemoryStream(containerBytes), ZipArchiveMode.Read);
+        using var ms = new MemoryStream();
+        using (var target = new ZipArchive(ms, ZipArchiveMode.Create, leaveOpen: true))
+        {
+            foreach (var entry in source.Entries)
+            {
+                if (entry.FullName == entryName)
+                {
+                    AddEntry(target, entryName, content);
+                    continue;
+                }
+
+                var copy = target.CreateEntry(entry.FullName, CompressionLevel.Optimal);
+                using var from = entry.Open();
+                using var to = copy.Open();
+                from.CopyTo(to);
+            }
+        }
+
+        return ms.ToArray();
     }
 
     #endregion
